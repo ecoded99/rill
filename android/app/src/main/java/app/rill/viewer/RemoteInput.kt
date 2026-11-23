@@ -2,23 +2,29 @@ package app.rill.viewer
 
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.ViewTreeObserver
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONObject
-import kotlin.math.abs
 
 internal class RemoteInput(
+    private val scope: CoroutineScope,
     private val ready: () -> Boolean,
     private val picture: () -> Picture?,
     private val send: (String, JSONObject) -> Boolean,
+    private val sendMove: (JSONObject, Boolean) -> Boolean,
     private val sendText: (String) -> Int?,
+    private val clock: () -> Long = SystemClock::elapsedRealtime,
 ) {
     var touchpad by mutableStateOf(false)
         private set
@@ -27,13 +33,21 @@ internal class RemoteInput(
     var pointer by mutableStateOf<Offset?>(null)
         private set
     private var nextMove = 0L
+    private var moveDirty = false
+    private var pendingMove: Job? = null
+    private var windowActive = false
+    private var activityFocused = false
+    private var popupFocused = false
+    private var pendingBlur: Job? = null
+    private var gestureEpoch = 0L
+    private var dragEpoch: Long? = null
     private val heldKeys = mutableSetOf<Int>()
     var keyboardOpen by mutableStateOf(false)
         private set
     var imeView: RemoteImeView? = null
     val keyboard = RemoteKeyQueue(
-        sendText = { if (ready()) sendText(it) else null },
-        sendKey = { code, down -> ready() && send("key", JSONObject().put("key", code).put("down", down)) },
+        sendText = { if (canSend()) sendText(it) else null },
+        sendKey = { code, down -> canSend() && send("key", JSONObject().put("key", code).put("down", down)) },
         releaseKeys = ::releaseControls,
     )
 
@@ -53,6 +67,60 @@ internal class RemoteInput(
         touchpad = enabled
     }
 
+    fun setWindowActive(active: Boolean) {
+        if (windowActive == active) return
+        windowActive = active
+        if (!active) {
+            activityFocused = false
+            popupFocused = false
+            pendingBlur?.cancel()
+            pendingBlur = null
+            release()
+        }
+    }
+
+    fun setWindowFocus(focused: Boolean, popup: Boolean = false) {
+        if (popup) {
+            popupFocused = focused
+        } else {
+            if (activityFocused && !focused) {
+                if (dragEpoch != null) endDrag()
+                gestureEpoch++
+                discardMove()
+            }
+            activityFocused = focused
+        }
+        if (activityFocused || popupFocused) {
+            pendingBlur?.cancel()
+            pendingBlur = null
+        } else if (windowActive && pendingBlur == null) {
+            // Android reports the old window's loss before the in-app popup gains focus.
+            pendingBlur = scope.launch {
+                delay(48)
+                pendingBlur = null
+                release()
+            }
+        }
+    }
+
+    private fun canSend() = windowActive && (activityFocused || popupFocused) && ready()
+
+    fun beginGesture() = gestureEpoch.takeIf { touchpad && activityFocused && canSend() }
+
+    fun acceptsGesture(epoch: Long) = epoch == beginGesture()
+
+    fun finishGesture(epoch: Long, completed: Boolean) {
+        if (epoch != gestureEpoch) return
+        if (!completed) {
+            discardMove()
+            if (dragging) release()
+        } else if (dragEpoch == epoch) {
+            endDrag()
+        } else {
+            flushMove()
+        }
+    }
+
     private fun position(): Offset {
         pointer?.let { return it }
         val frame = picture()
@@ -62,41 +130,75 @@ internal class RemoteInput(
     private fun coordinates() = JSONObject().put("x", position().x.toDouble()).put("y", position().y.toDouble())
 
     fun move(delta: Offset, width: Float, height: Float) {
-        if (!ready()) return
+        if (!canSend()) return
         val point = position()
-        pointer = Offset((point.x + delta.x / width.coerceAtLeast(1f)).coerceIn(0f, 1f),
+        val next = Offset((point.x + delta.x / width.coerceAtLeast(1f)).coerceIn(0f, 1f),
             (point.y + delta.y / height.coerceAtLeast(1f)).coerceIn(0f, 1f))
-        val now = SystemClock.elapsedRealtime()
-        if (now >= nextMove) {
-            nextMove = now + 32
+        if (next == point) return
+        pointer = next
+        moveDirty = true
+        val wait = nextMove - clock()
+        if (wait <= 0) {
             flushMove()
+        } else if (pendingMove == null) {
+            pendingMove = scope.launch {
+                delay(wait)
+                pendingMove = null
+                flushMove()
+            }
         }
     }
 
-    fun flushMove() {
-        if (ready() && pointer != null) send("move", coordinates())
+    private fun flushMove() {
+        val dirty = moveDirty
+        discardMove()
+        if (!dirty || !canSend()) return
+        nextMove = clock() + 32
+        moveDirty = !sendMove(coordinates(), dragging)
+    }
+
+    private fun discardMove() {
+        pendingMove?.cancel()
+        pendingMove = null
+        moveDirty = false
     }
 
     private fun button(button: Int, down: Boolean) = send("button", coordinates().put("button", button).put("down", down))
 
     fun click(button: Int) {
-        if (ready() && !dragging && button(button, true)) button(button, false)
+        if (!canSend() || dragging) return
+        discardMove()
+        if (button(button, true) && !button(button, false)) release()
     }
 
-    fun startDrag(): Boolean {
-        if (ready() && !dragging) dragging = button(0, true)
+    fun startDrag(epoch: Long? = null): Boolean {
+        if (epoch != null && !acceptsGesture(epoch)) return false
+        if (canSend() && !dragging) {
+            discardMove()
+            dragging = button(0, true)
+            if (dragging) dragEpoch = epoch
+        }
         return dragging
     }
 
     fun toggleDrag() {
-        if (dragging) {
-            if (!button(0, false)) release()
-            dragging = false
-        } else startDrag()
+        if (dragging) endDrag() else startDrag()
+    }
+
+    private fun endDrag() {
+        if (!dragging) return
+        // Button-up carries the latest absolute position on the ordered channel.
+        discardMove()
+        if (!canSend() || !button(0, false)) release()
+        dragging = false
+        dragEpoch = null
     }
 
     fun scroll(delta: Int) {
-        if (ready() && !dragging) send("scroll", coordinates().put("dy", delta))
+        if (canSend() && !dragging) {
+            discardMove()
+            send("scroll", coordinates().put("dy", delta))
+        }
     }
 
     fun hardwareKey(event: KeyEvent): Boolean {
@@ -104,7 +206,7 @@ internal class RemoteInput(
         val code = windowsKey(event.keyCode) ?: return false
         if (keyboardOpen && imeView?.handleComposingKey(event) == true) return true
         return when (event.action) {
-            KeyEvent.ACTION_DOWN -> if (ready() && keyboard.key(code, true)) { heldKeys.add(code); true } else false
+            KeyEvent.ACTION_DOWN -> if (canSend() && keyboard.key(code, true)) { heldKeys.add(code); true } else false
             KeyEvent.ACTION_UP -> if (heldKeys.remove(code)) { keyboard.key(code, false); true } else false
             else -> false
         }
@@ -116,11 +218,28 @@ internal class RemoteInput(
     }
 
     private fun releaseControls() {
+        gestureEpoch++
+        discardMove()
         send("release", JSONObject())
         dragging = false
+        dragEpoch = null
         pointer = null
         nextMove = 0
         heldKeys.clear()
+    }
+}
+
+@Composable
+internal fun TrackRemotePopupFocus(input: RemoteInput) {
+    val view = LocalView.current
+    DisposableEffect(input, view) {
+        val listener = ViewTreeObserver.OnWindowFocusChangeListener { input.setWindowFocus(it, popup = true) }
+        view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
+        input.setWindowFocus(view.hasWindowFocus(), popup = true)
+        onDispose {
+            view.viewTreeObserver.removeOnWindowFocusChangeListener(listener)
+            input.setWindowFocus(false, popup = true)
+        }
     }
 }
 
@@ -166,43 +285,33 @@ internal fun windowsKey(key: Int): Int? = when (key) {
     else -> null
 }
 
-internal fun Modifier.remoteTouchpad(input: RemoteInput, width: Float, height: Float) = pointerInput(input, width, height) {
+internal fun Modifier.remoteTouchpad(input: RemoteInput, camera: ViewerCamera) = pointerInput(input, camera) {
     awaitEachGesture {
         val first = awaitFirstDown()
+        val epoch = input.beginGesture() ?: return@awaitEachGesture
         first.consume()
-        var fingers = 1
-        var travel = 0f
-        var scroll = 0f
-        var started = false
-        var dragging = false
-        val scrollStep = 26.dp.toPx()
+        val gesture = TouchpadGesture(first, viewConfiguration.touchSlop,
+            viewConfiguration.longPressTimeoutMillis, 26.dp.toPx())
+        var completed = false
         try {
             do {
                 val event = awaitPointerEvent()
-                val pressed = event.changes.count { it.pressed }
-                fingers = maxOf(fingers, pressed)
-                val delta = event.calculatePan()
-                travel += delta.getDistance()
-                val justStarted = !started && travel > viewConfiguration.touchSlop
-                if (justStarted) started = true
-                if (started && fingers == 1 && pressed == 1) {
-                    if (justStarted && !input.dragging && event.changes.first().uptimeMillis - first.uptimeMillis >=
-                        viewConfiguration.longPressTimeoutMillis && input.startDrag()) dragging = true
-                    input.move(delta, width, height)
-                } else if (started && fingers == 2 && pressed == 2) {
-                    scroll += delta.y
-                    if (abs(scroll) >= scrollStep) {
-                        val steps = (scroll / scrollStep).toInt().coerceIn(-4, 4)
-                        input.scroll(steps * 120)
-                        scroll -= steps * scrollStep
+                if (!input.acceptsGesture(epoch)) return@awaitEachGesture
+                when (val action = gesture.update(event.changes)) {
+                    is TouchpadAction.Move -> {
+                        if (action.startDrag && !input.dragging && !input.startDrag(epoch)) return@awaitEachGesture
+                        input.move(action.delta, camera.width.toFloat(), camera.height.toFloat())
                     }
+                    is TouchpadAction.Scroll -> input.scroll(action.delta)
+                    is TouchpadAction.Click -> input.click(action.button)
+                    null -> Unit
                 }
+                if (gesture.cancelled) return@awaitEachGesture
                 event.changes.forEach { it.consume() }
             } while (event.changes.any { it.pressed })
-            if (started) input.flushMove()
-            else if (fingers <= 2) input.click(if (fingers == 1) 0 else 2)
+            completed = true
         } finally {
-            if (dragging && input.dragging) input.toggleDrag()
+            input.finishGesture(epoch, completed)
         }
     }
 }

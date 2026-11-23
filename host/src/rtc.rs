@@ -236,6 +236,41 @@ enum Channel {
     Pixels,
 }
 
+impl Channel {
+    fn carries_input(self, command: &Input) -> bool {
+        self == Self::Control || (self == Self::Fast && matches!(command, Input::Move { .. }))
+    }
+
+    fn accept_input_serial(self, watermark: &mut u32, serial: u32) -> bool {
+        if self != Self::Control && serial <= *watermark {
+            return false;
+        }
+        *watermark = (*watermark).max(serial);
+        true
+    }
+}
+
+#[test]
+fn move_is_the_only_input_allowed_on_the_unordered_channel() {
+    let movement = Input::Move { x: 0.25, y: 0.75 };
+    assert!(Channel::Control.carries_input(&movement));
+    assert!(Channel::Fast.carries_input(&movement));
+    assert!(!Channel::Pixels.carries_input(&movement));
+    assert!(!Channel::Fast.carries_input(&Input::Release));
+    assert!(!Channel::Fast.carries_input(&Input::Button { x: 0.25, y: 0.75, button: 0, down: true }));
+}
+
+#[test]
+fn ordered_input_advances_the_fence_for_delayed_fast_motion() {
+    let mut watermark = 0;
+    assert!(Channel::Fast.accept_input_serial(&mut watermark, 4));
+    assert!(Channel::Control.accept_input_serial(&mut watermark, 3));
+    assert_eq!(watermark, 4);
+    assert!(Channel::Control.accept_input_serial(&mut watermark, 6));
+    assert!(!Channel::Fast.accept_input_serial(&mut watermark, 5));
+    assert!(Channel::Fast.accept_input_serial(&mut watermark, 7));
+}
+
 impl Rtc {
     pub fn new(screen: Arc<Screen>, synthetic: bool, cap_bps: Option<u32>, service: bool) -> Self {
         #[cfg(windows)]
@@ -945,8 +980,7 @@ async fn run_peer(
                         if detail.is_some() { patches.receipt(id, detail); } else { patches.acknowledge(id); }
                     },
                     ClientMessage::Input { revision, serial, command } if device.role == Role::Control => {
-                        let reliable = !matches!(command, Input::Move { .. });
-                        if (reliable && channel != Channel::Control) || (!reliable && channel != Channel::Fast) {
+                        if !channel.carries_input(&command) {
                             continue;
                         }
                         let mut leases = rill.leases.lock().unwrap();
@@ -954,6 +988,8 @@ async fn run_peer(
                             continue;
                         }
                         if matches!(command, Input::Release) {
+                            // A late unordered move must not undo the release boundary.
+                            channel.accept_input_serial(&mut input_serial, serial);
                             leases.held.release();
                             continue;
                         }
@@ -970,8 +1006,7 @@ async fn run_peer(
                             continue;
                         }
                         if let Some(display) = target {
-                            if reliable || serial > input_serial {
-                                input_serial = input_serial.max(serial);
+                            if channel.accept_input_serial(&mut input_serial, serial) {
                                 leases.held.apply(command.clone(), display, rill.synthetic);
                                 leases.last_input = Some(Instant::now());
                                 if let Input::Button { x, y, button: 0, down: true } = command {
@@ -1191,6 +1226,7 @@ async fn run_peer(
                         "display":crate::screen::source_id(frame.geometry.source),
                         "tile_cache":true,"detail_pipeline":true,"keep_view_lease":device.role == Role::View,
                         "compact_focus":device.role == Role::View, "text_input":true,
+                        "ordered_drag":device.role == Role::Control,
                         "hold_video":hold_video,
                         "bitrate":bitrate, "rtt":feedback.rtt, "cursor":frame.cursor, "cursor_seq":cursor_seq,
                     }));

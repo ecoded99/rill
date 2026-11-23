@@ -2,6 +2,7 @@ package app.rill.viewer
 
 import android.app.Application
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.os.Build
@@ -82,13 +83,32 @@ import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private val viewer by viewModels<ViewerModel>()
+    private var inputResumed = false
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean =
         viewer.remoteInput.hardwareKey(event) || super.dispatchKeyEvent(event)
 
+    override fun onResume() {
+        super.onResume()
+        inputResumed = true
+        viewer.remoteInput.setWindowActive(true)
+        viewer.remoteInput.setWindowFocus(hasWindowFocus())
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (inputResumed) viewer.remoteInput.setWindowFocus(hasFocus)
+    }
+
     override fun onPause() {
-        viewer.remoteInput.release()
+        inputResumed = false
+        viewer.remoteInput.setWindowActive(false)
         super.onPause()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        viewer.remoteInput.release()
+        super.onConfigurationChanged(newConfig)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -157,9 +177,11 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
     private var engine: RtcEngine? = null
     private var session: Session? = null
     internal val remoteInput = RemoteInput(
+        scope = viewModelScope,
         ready = { host?.canControl == true && path != null && warning.isEmpty() && (picture?.inputRevision ?: 0) != 0 },
         picture = { picture },
         send = { event, fields -> session?.input(event, fields) == true },
+        sendMove = { fields, dragging -> session?.input("move", fields, orderedMove = dragging) == true },
         sendText = { session?.sendText(it) },
     )
     @Volatile private var lastFrame = 0L
@@ -252,7 +274,8 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
     override fun textResult(serial: Int, applied: Boolean) = remoteInput.keyboard.textResult(serial, applied)
     override fun picture(picture: Picture) {
         val previous = this.picture
-        if (previous != null && previous.inputRevision != picture.inputRevision) remoteInput.release()
+        val inputChanged = previous != null &&
+            (previous.display != picture.display || previous.inputRevision != picture.inputRevision)
         val sourceChanged = previous?.display != null && picture.display != null &&
             (previous.display != picture.display || previous.inputRevision != picture.inputRevision)
         if (sourceChanged) {
@@ -262,12 +285,14 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         if (sourceChanged || previous != null && (picture.sourceWidth != previous.sourceWidth || picture.sourceHeight != previous.sourceHeight)) {
             clearDetail()
         }
-        if (picture.generation != this.picture?.generation || picture.mode != this.picture?.mode) {
+        val waiting = if (picture.generation != previous?.generation || picture.mode != previous?.mode) {
             lastFrame = 0
-            if (!picture.holdVideo && warning.isEmpty()) warning = "Waiting for a fresh image…"
-        } else if (picture.mode == "video" && frameAge() > 3200 && warning.isEmpty()) {
-            warning = "Waiting for a fresh image…"
+            !picture.holdVideo && warning.isEmpty()
+        } else {
+            picture.mode == "video" && frameAge() > 3200 && warning.isEmpty()
         }
+        if (inputChanged || waiting) remoteInput.release()
+        if (waiting) warning = "Waiting for a fresh image…"
         this.picture = picture
         displayReady = true
     }
@@ -475,16 +500,15 @@ private fun Viewer(model: ViewerModel) {
                     }
                 }
             }
-            if (model.remoteInput.touchpad) Box(Modifier.matchParentSize().remoteTouchpad(model.remoteInput,
-                camera.width.toFloat(), camera.height.toFloat()))
+            if (model.remoteInput.touchpad) Box(Modifier.matchParentSize().remoteTouchpad(model.remoteInput, camera))
             else Box(Modifier.matchParentSize()
-                .pointerInput(camera) {
+                .pointerInput(camera, picture?.display, picture?.inputRevision) {
                     detectTapGestures(onTap = { toolsOpen = !toolsOpen }, onDoubleTap = { point ->
                         if (zoom > 1f) reset(false) else transform(point, Offset.Zero, 2f)
                         model.focus(viewport.value, settled = true)
                     })
                 }
-                .pointerInput(camera) {
+                .pointerInput(camera, picture?.display, picture?.inputRevision) {
                     detectViewerTransform(::transform) { model.focus(viewport.value, settled = true) }
                 })
             PanIndicators(viewport, Modifier.matchParentSize())
@@ -554,7 +578,10 @@ private suspend fun PointerInputScope.detectViewerTransform(
                     }
                 }
             }
-            if (dragging) event.changes.forEach { if (it.positionChanged()) it.consume() }
+            val multiple = event.changes.count { it.pressed } > 1
+            event.changes.forEach {
+                if ((dragging && it.positionChanged()) || (multiple && it.pressed && !it.previousPressed)) it.consume()
+            }
         } while (event.changes.any { it.pressed })
         if (dragging) settled()
     }

@@ -62,6 +62,7 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
                 ToolButton(R.drawable.rill_more, "Session options", { menu = true })
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false },
                     modifier = Modifier.widthIn(min = 200.dp, max = 300.dp)) {
+                    TrackRemotePopupFocus(model.remoteInput)
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                         Text(model.host?.label.orEmpty(), style = MaterialTheme.typography.titleSmall,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)

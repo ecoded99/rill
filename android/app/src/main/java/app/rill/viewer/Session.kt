@@ -49,6 +49,7 @@ data class Picture(
     val textInput: Boolean = false,
     val display: String? = null,
     val holdVideo: Boolean = false,
+    val orderedDrag: Boolean = false,
 )
 
 data class Viewport(val left: Float, val top: Float, val right: Float, val bottom: Float,
@@ -188,7 +189,8 @@ internal class Session(
         active = null
     }
 
-    fun input(event: String, fields: JSONObject): Boolean = sendInput(event, fields) != null
+    fun input(event: String, fields: JSONObject, orderedMove: Boolean = false): Boolean =
+        sendInput(event, fields, orderedMove) != null
 
     fun sendText(text: String): Int? = sendInput("text", JSONObject().put("text", text))
 
@@ -197,15 +199,16 @@ internal class Session(
         recoveryDeadline = null
     }
 
-    private fun sendInput(event: String, fields: JSONObject): Int? {
+    private fun sendInput(event: String, fields: JSONObject, orderedMove: Boolean = false): Int? {
         if (!host.canControl || closed) return null
         val path = active?.takeIf { it.viable() } ?: return null
         val picture = current
         val revision = picture?.inputRevision ?: 0
         if ((event != "release" && revision == 0) || (event == "text" && picture?.textInput != true)) return null
         val move = event == "move"
+        val fast = move && !(orderedMove && picture?.orderedDrag == true)
         val serial = ++inputSerial
-        val sent = path.send(if (move) "fast" else "control", fields.put("type", "input")
+        val sent = path.send(if (fast) "fast" else "control", fields.put("type", "input")
             .put("event", event).put("revision", revision).put("serial", serial),
             maxBuffered = if (move) 2400L else 8192L)
         // A reliable command can be a key or button release. A broken control path
@@ -450,7 +453,7 @@ internal class Session(
                 val picture = Picture(mode, generation, width, height, x, y,
                     data.optInt("source_width", width), data.optInt("source_height", height),
                     inputRevision = data.optInt("revision"), textInput = data.optBoolean("text_input"),
-                    display = display, holdVideo = holdVideo)
+                    display = display, holdVideo = holdVideo, orderedDrag = data.optBoolean("ordered_drag"))
                 current = picture
                 listener.picture(picture)
                 if (!newGeneration && previous?.holdVideo == true && !holdVideo) publishPatch()
