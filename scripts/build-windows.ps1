@@ -50,7 +50,7 @@ if ((Get-FileHash -LiteralPath $hostExe).Hash -ne (Get-FileHash -LiteralPath $st
 Set-Location -LiteralPath (Join-Path $project 'desktop')
 npm.cmd ci --no-audit --no-fund
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-npm.cmd run tauri build -- --bundles nsis
+npm.cmd run tauri build -- --bundles nsis -- --locked
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $setup = Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "release/bundle/nsis/$($tauri.productName)_${desktopVersion}_x64-setup.exe")
 $desktopExe = Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release/rill-desktop.exe')
