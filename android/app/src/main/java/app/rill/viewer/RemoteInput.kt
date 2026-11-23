@@ -28,6 +28,8 @@ import kotlinx.coroutines.delay
 import org.json.JSONObject
 import kotlin.math.abs
 
+private const val MAX_REMOTE_TEXT_UNITS = 256
+
 internal class RemoteInput(
     private val ready: () -> Boolean,
     private val picture: () -> Picture?,
@@ -101,14 +103,18 @@ internal class RemoteInput(
         if (ready() && !dragging) send("scroll", coordinates().put("dy", delta))
     }
 
+    val draftTooLong: Boolean get() = draft.length > MAX_REMOTE_TEXT_UNITS
+    val canSendDraft: Boolean get() = draft.isNotEmpty() && !draftTooLong && pendingText == null
+    val draftLength: String get() = "${draft.length} / $MAX_REMOTE_TEXT_UNITS UTF-16 units"
+
     fun editDraft(value: String) {
         if (pendingText != null) return
-        draft = value.take(256).let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }
+        draft = value
         textNotice = null
     }
 
     fun submitDraft() {
-        if (pendingText != null || draft.isEmpty()) return
+        if (!canSendDraft) return
         pendingText = if (ready()) sendText(draft) else null
         textNotice = if (pendingText != null) "Waiting for Windows to confirm…"
             else "Could not send text. Your draft is still here."
@@ -245,6 +251,11 @@ internal fun RemoteKeyboard(input: RemoteInput, canType: Boolean, close: () -> U
                 OutlinedTextField(input.draft, input::editDraft, Modifier.fillMaxWidth().focusRequester(focus),
                     label = { Text("Text to send") }, singleLine = true,
                     readOnly = input.pendingText != null,
+                    isError = input.draftTooLong,
+                    supportingText = {
+                        Text(if (input.draftTooLong) "Shorten text before sending. ${input.draftLength}."
+                            else input.draftLength)
+                    },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { input.submitDraft() }))
                 LaunchedEffect(Unit) { focus.requestFocus(); keyboard?.show() }
@@ -261,6 +272,6 @@ internal fun RemoteKeyboard(input: RemoteInput, canType: Boolean, close: () -> U
         }
     }, confirmButton = {
         if (canType) TextButton(onClick = input::submitDraft,
-            enabled = input.draft.isNotEmpty() && input.pendingText == null) { Text("Send") }
+            enabled = input.canSendDraft) { Text("Send") }
     }, dismissButton = { TextButton(onClick = close) { Text("Close") } })
 }
