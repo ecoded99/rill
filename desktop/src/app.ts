@@ -40,6 +40,8 @@ const statsPanel = byId("nerd-stats");
 const statsValues = byId("nerd-stats-values");
 const surface = byId("surface");
 const waiting = byId("waiting");
+const remoteStatus = byId("remote-status");
+const remoteGuidance = byId("remote-guidance");
 const keyboardDialog = byId<HTMLDialogElement>("keyboard-dialog");
 const focusRemote = button("focus-remote");
 const nativeWindow = isTauri() ? getCurrentWindow() : null;
@@ -124,6 +126,7 @@ function updateDeviceList(): void {
     row.className = "device" + (activeRemote?.host === peer.host ? " selected" : "");
     const connect = document.createElement("button");
     connect.className = "device-main";
+    connect.dataset.host = peer.host;
     const glyph = document.createElement("span");
     glyph.className = "device-icon";
     glyph.setAttribute("aria-hidden", "true");
@@ -141,7 +144,7 @@ function updateDeviceList(): void {
     forget.textContent = "×";
     forget.setAttribute("aria-label", "Remove " + peer.label);
     forget.onclick = async () => {
-      if (activeRemote?.host === peer.host) disconnect();
+      if (activeRemote?.host === peer.host) void disconnect();
       peers.splice(peers.indexOf(peer), 1);
       await forgetIdentity(peer.host);
       save();
@@ -202,12 +205,23 @@ byId<HTMLFormElement>("pair-form").onsubmit = async event => {
   }
 };
 
-function showWarning(message: string): void {
+function renderSessionStatus(message: string, guidance = ""): void {
+  if (remoteStatus.textContent !== message) remoteStatus.textContent = message;
+  const announcement = guidance ? " " + guidance : "";
+  if (remoteGuidance.textContent !== announcement) remoteGuidance.textContent = announcement;
+}
+
+function showWarning(message: string, guidance: string): void {
   if (waiting.hidden) session?.input({ event: "release" });
-  text("waiting", message);
-  text("remote-status", message);
+  if (waiting.textContent !== guidance) waiting.textContent = guidance;
+  renderSessionStatus(message, guidance);
   show("waiting", true);
   focusRemote.disabled = true;
+}
+
+function showPictureWarning(): void {
+  if (surface.hidden) showWarning("Waiting for the first image…", "Connected to the PC.");
+  else showWarning("Waiting for a fresh image…", "Showing the last image.");
 }
 
 function freshPicture(): void {
@@ -218,8 +232,7 @@ function freshPicture(): void {
   if (focusRemote.disabled) focusRemote.disabled = false;
   const permission = activeRemote?.role === "control" ? "Full control" : "View only";
   const mode = status?.mode === "patches" ? "Low bandwidth" : "Live";
-  const label = mode + " · " + permission;
-  if (byId("remote-status").textContent !== label) text("remote-status", label);
+  renderSessionStatus(mode + " · " + permission);
 }
 
 function resetPicture(): void {
@@ -308,7 +321,7 @@ for (const element of [statsToggle, statsPanel]) element.addEventListener("keydo
 document.addEventListener("visibilitychange", () => setStatsOpen(!statsPanel.hidden));
 
 function connectTo(peer: Remote): void {
-  disconnect();
+  void disconnect();
   changeTab(false);
   activeRemote = peer;
   show("empty-view", false);
@@ -318,14 +331,18 @@ function connectTo(peer: Remote): void {
   if (peer.role === "control") surface.setAttribute("aria-describedby", "keyboard-release");
   else surface.removeAttribute("aria-describedby");
   text("remote-name", peer.label);
-  showWarning("Connecting…");
+  text("route", "");
+  showWarning("Connecting…", "Looking for the PC.");
+  let hasRoute = false;
   session = new RemoteSession(peer, {
     route: next => {
+      hasRoute = next !== null;
       status = null;
       displayedRevision = undefined;
       resetPicture();
       text("route", next ? routeName(next) : "");
-      showWarning(next ? "Waiting for a fresh image…" : "Reconnecting · showing the last image");
+      if (next) showPictureWarning();
+      else showWarning("Reconnecting…", surface.hidden ? "Trying to reach the PC again." : "Showing the last image.");
     },
     track: stream => {
       video.srcObject = stream;
@@ -346,7 +363,7 @@ function connectTo(peer: Remote): void {
       displayedRevision = next.revision;
       if (next.generation !== status?.generation || next.mode !== status?.mode) {
         resetPicture();
-        if (waiting.hidden) showWarning("Waiting for a fresh image…");
+        if (waiting.hidden || surface.hidden) showPictureWarning();
       }
       status = next;
       if (next.mode === "video") video.hidden = false;
@@ -360,7 +377,12 @@ function connectTo(peer: Remote): void {
     warning: message => {
       status = null;
       resetPicture();
-      showWarning(message);
+      if (hasRoute) {
+        showWarning(message, surface.hidden ? "Check that the PC has an active display." : "Showing the last image.");
+      } else {
+        const guidance = "Check that Rill is sharing on the PC and both devices are online.";
+        showWarning(message, (surface.hidden ? "" : "Showing the last image. ") + guidance);
+      }
     },
     stats: renderStats,
     age: () => status?.mode === "video" && currentPicture ? Math.round(performance.now() - currentPicture) : 0,
@@ -371,6 +393,7 @@ function connectTo(peer: Remote): void {
     },
   });
   updateDeviceList();
+  button("disconnect").focus();
 }
 
 function routeName(peer: Route): string {
@@ -378,14 +401,14 @@ function routeName(peer: Route): string {
   return new URL(peer.base).hostname === "127.0.0.1" ? "Local" : "Tailscale";
 }
 
-function disconnect(): void {
+function disconnect(): Promise<void> {
   setStatsOpen(false);
   session?.close();
   session = null;
   activeRemote = null;
   keyboardDialog.close();
   text("fullscreen-error", "");
-  void setSessionFullscreen(false);
+  const finished = setSessionFullscreen(false);
   status = null;
   displayedSource = undefined;
   displayedRevision = undefined;
@@ -402,8 +425,15 @@ function disconnect(): void {
   show("session-tools", false);
   show("empty-view", true);
   updateDeviceList();
+  return finished;
 }
-button("disconnect").onclick = disconnect;
+button("disconnect").onclick = async () => {
+  const peer = activeRemote;
+  await disconnect();
+  if (activeRemote || byId("connect-panel").hidden) return;
+  const device = peer && byId("devices").querySelector<HTMLButtonElement>('[data-host="' + CSS.escape(peer.host) + '"]');
+  (device || button("open-pair")).focus();
+};
 
 function onVideo(): void {
   if (session && status?.mode === "video") {
@@ -566,16 +596,16 @@ const keys: Record<string, number> = {
 function keyboard(event: KeyboardEvent): void {
   if (activeRemote?.role !== "control") return;
   if (event.code === "Escape" && event.ctrlKey && event.altKey) {
-    surface.blur();
+    button("remote-keyboard").focus();
     event.preventDefault();
     return;
   }
+  if (!waiting.hidden) return;
   const code = event.code;
   const key = keys[code] ?? (/^(?:Key[A-Z]|Digit[0-9])$/.test(code) ? code.at(-1)!.charCodeAt(0)
     : /^F(?:[1-9]|1[0-2])$/.test(code) ? 111 + Number(code.slice(1)) : 0);
   if (!key) return;
   event.preventDefault();
-  if (!waiting.hidden) return;
   session?.input({ event: "key", key, down: event.type === "keydown" });
 }
 surface.onkeydown = keyboard;
@@ -787,6 +817,6 @@ window.setInterval(() => {
   expireInvite();
   void refreshHost().catch(() => {});
   if (status?.mode === "video" && waiting.hidden && currentPicture && performance.now() - currentPicture > 3200) {
-    showWarning("Waiting for a fresh image…");
+    showPictureWarning();
   }
 }, 1000);

@@ -28,7 +28,7 @@
             <div class="session-identity">
               <strong id="remote-name"></strong>
               <div class="session-meta muted small">
-                <span id="remote-status" role="status">Connecting…</span>
+                <span role="status"><span id="remote-status"></span><span id="remote-guidance" class="visually-hidden"></span></span>
                 <span id="route"></span>
               </div>
             </div>
@@ -48,7 +48,7 @@
                 <button id="remote-keyboard" class="button compact" type="button" aria-haspopup="dialog" hidden>Keyboard</button>
                 <button id="fullscreen" class="button compact" type="button">Full screen</button>
                 <button id="nerd-stats-toggle" class="button compact" type="button" aria-expanded="false" aria-controls="nerd-stats">Nerd stats</button>
-                <button id="disconnect" class="button compact" type="button">Disconnect</button>
+                <button id="disconnect" class="button compact" type="button" aria-describedby="remote-name">Disconnect</button>
               </div>
             </div>
           </header>
@@ -65,7 +65,7 @@
               <canvas id="patch-canvas" hidden></canvas>
               <span id="cursor" class="remote-pointer" aria-hidden="true" hidden></span>
             </div>
-            <div id="waiting" class="waiting" role="status" hidden></div>
+            <div id="waiting" class="waiting" aria-hidden="true" hidden></div>
             <section id="nerd-stats" class="nerd-stats" aria-labelledby="nerd-stats-title" tabindex="0" hidden>
               <div class="nerd-stats-header">
                 <h2 id="nerd-stats-title">Nerd stats</h2>

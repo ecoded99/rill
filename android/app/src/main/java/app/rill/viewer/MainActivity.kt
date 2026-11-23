@@ -186,6 +186,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
     )
     @Volatile private var lastFrame = 0L
     private var displayReady = false
+    private var hasPicture = false
 
     val eglContext get() = engine?.eglContext
 
@@ -219,7 +220,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         disconnect()
         val rtc = engine ?: RtcEngine(app).also { engine = it }
         host = remote
-        warning = "Connecting…"
+        warning = "Connecting… Looking for the PC."
         session = Session(app, viewModelScope, rtc, remote, this)
     }
 
@@ -240,6 +241,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         showBitmap = false
         lastFrame = 0
         displayReady = false
+        hasPicture = false
     }
 
     fun focus(viewport: Viewport, settled: Boolean = false) = session?.focus(viewport, settled)
@@ -254,6 +256,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
     fun videoDisplayed(source: VideoTrack?) {
         if (source !== track || !displayReady || picture?.mode != "video" || path == null) return
         lastFrame = SystemClock.elapsedRealtime()
+        hasPicture = true
         session?.pictureDisplayed()
         if (warning.isNotEmpty() || showBitmap) {
             if (showBitmap) clearDetail()
@@ -267,8 +270,16 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         path = route
         lastFrame = 0
         displayReady = false
-        warning = if (route == null) "Reconnecting · showing the last image" else "Waiting for a fresh image…"
+        warning = when {
+            route != null -> pictureWarning()
+            hasPicture -> "Reconnecting… Showing the last image."
+            else -> "Reconnecting… Trying to reach the PC again."
+        }
     }
+
+    private fun pictureWarning() = if (hasPicture) "Waiting for a fresh image… Showing the last image."
+        else "Waiting for the first image… Connected to the PC."
+
     override fun track(track: VideoTrack?) { this.track = track }
     override fun textResult(serial: Int, applied: Boolean) = remoteInput.keyboard.textResult(serial, applied)
     override fun picture(picture: Picture) {
@@ -278,6 +289,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         val sourceChanged = previous?.display != null && picture.display != null &&
             (previous.display != picture.display || previous.inputRevision != picture.inputRevision)
         if (sourceChanged) {
+            hasPicture = false
             bitmap = null
             showBitmap = false
         }
@@ -291,13 +303,14 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
             picture.mode == "video" && frameAge() > 3200 && warning.isEmpty()
         }
         if (inputChanged || waiting) remoteInput.release()
-        if (waiting) warning = "Waiting for a fresh image…"
+        if (waiting || sourceChanged && warning.isNotEmpty()) warning = pictureWarning()
         this.picture = picture
         displayReady = true
     }
     override fun patch(bitmap: Bitmap) {
         this.bitmap = bitmap
         showBitmap = true
+        hasPicture = true
         warning = ""
         lastFrame = SystemClock.elapsedRealtime()
         session?.pictureDisplayed()
@@ -313,7 +326,14 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         remoteInput.release()
         displayReady = false
         lastFrame = 0
-        warning = message
+        warning = when {
+            path == null -> {
+                val stale = if (hasPicture) " Showing the last image." else ""
+                "$message$stale Check that Rill is sharing on the PC and both devices are online."
+            }
+            hasPicture -> "$message Showing the last image."
+            else -> "$message Check that the PC has an active display."
+        }
     }
     internal fun requestStats(visible: Boolean) {
         statsRequested = visible

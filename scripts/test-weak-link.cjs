@@ -20,7 +20,8 @@ const monitors = suite === "multi-monitor" || suite === "multi-monitor-view";
 const viewOnly = suite === "permissions" || suite === "multi-monitor-view";
 const hostPort = Number(process.env.RILL_TEST_PORT ?? (viewOnly ? 35826 : direct ? 35823 : 35822));
 if (!Number.isInteger(hostPort) || hostPort < 1024 || hostPort > 65535) throw Error("Invalid test port.");
-const ports = { host: hostPort, web: 5173 };
+const ports = { host: hostPort };
+const webOrigin = process.env.RILL_TEST_WEB_ORIGIN ?? "http://127.0.0.1:5173";
 const shape = { bps: 128_000, delay: 150, loss: 0.02, down: false, epoch: 0 };
 if (startup) Object.assign(shape, { bps: 8_000_000, delay: 5, loss: 0 });
 let seed = 43195;
@@ -388,7 +389,8 @@ async function main() {
         if (side === "viewer") viewerTarget = real;
       });
     }
-    await page.addInitScript(({ ip, hostPort, viewerPort, direct, startup, monitors }) => {
+    const freshness = suite === "freshness";
+    await page.addInitScript(({ ip, hostPort, viewerPort, direct, startup, monitors, freshness }) => {
       const Rtc = window.RTCPeerConnection;
       window.rillLabPeers = [];
       window.rillLabChannels = {};
@@ -425,6 +427,13 @@ async function main() {
             if (monitors && channel.label === "pixels") {
               channel.addEventListener("message", event => { window.rillLabPatch = event.data; });
             }
+            if (freshness && channel.label === "fast") {
+              channel.addEventListener("message", event => {
+                if (window.rillLabPausePongs && typeof event.data === "string" && JSON.parse(event.data).type === "pong") {
+                  event.stopImmediatePropagation();
+                }
+              });
+            }
             if (startup && channel.label === "control") {
               const send = channel.send.bind(channel);
               channel.send = data => {
@@ -445,12 +454,23 @@ async function main() {
           return { type: description.type, sdp: rewrite(description.sdp, "viewer") };
         }
       };
-    }, { ip: address, hostPort: toHost?.address().port, viewerPort: toViewer?.address().port, direct, startup, monitors });
-    await page.goto("http://127.0.0.1:" + ports.web);
+    }, { ip: address, hostPort: toHost?.address().port, viewerPort: toViewer?.address().port, direct, startup, monitors, freshness });
+    await page.goto(webOrigin);
     if (startup) await page.evaluate(recordFirstPicture);
-    await page.locator("#empty-pair").click();
+    if (freshness) {
+      await page.evaluate(() => {
+        const status = document.getElementById("remote-status");
+        window.rillLabStatusLabels = [];
+        new MutationObserver(() => window.rillLabStatusLabels.push(status.textContent)).observe(status, { childList: true });
+      });
+      await page.locator("#empty-pair").press("Enter");
+      assert.equal(await page.locator("#pair-code").evaluate(field => field === document.activeElement), true);
+    } else {
+      await page.locator("#empty-pair").click();
+    }
     await page.locator("#pair-code").fill(invitation);
-    await page.locator("#confirm-pair").click();
+    if (freshness) await page.locator("#confirm-pair").press("Enter");
+    else await page.locator("#confirm-pair").click();
     const attached = await page.waitForFunction(() => {
       const screen = document.getElementById("patch-canvas");
       const video = document.getElementById("remote-video");
@@ -520,7 +540,7 @@ async function main() {
       await pause(2300);
       const inputDenied = (await page.evaluate(marker)) === color;
       const another = await browser.newPage();
-      await another.goto("http://127.0.0.1:" + ports.web);
+      await another.goto(webOrigin);
       await another.locator("#empty-pair").click();
       await another.locator("#pair-code").fill(invitation);
       await another.locator("#confirm-pair").click();
@@ -533,6 +553,26 @@ async function main() {
       await benchmarkLink(page);
       return;
     }
+    const labels = await page.evaluate(() => window.rillLabStatusLabels);
+    assert.ok(labels.includes("Connecting…"));
+    assert.ok(labels.includes("Waiting for the first image…"));
+    assert.equal(await page.locator("#disconnect").evaluate(button => button === document.activeElement), true);
+
+    const screen = page.locator("#surface");
+    await screen.focus();
+    await page.keyboard.press("Control+Alt+Escape");
+    assert.equal(await page.locator("#remote-keyboard").evaluate(button => button === document.activeElement), true);
+
+    await page.evaluate(() => { window.rillLabPausePongs = true; });
+    await page.waitForFunction(() => document.getElementById("remote-status").textContent === "Reconnecting…");
+    assert.equal(await page.locator("#waiting").textContent(), "Showing the last image.");
+    assert.equal(await page.locator("#waiting").getAttribute("aria-hidden"), "true");
+    assert.equal((await page.locator("#remote-status").locator("..").textContent()).trim(), "Reconnecting… Showing the last image.");
+    await screen.press("Tab");
+    assert.equal(await screen.evaluate(element => document.activeElement === element), false);
+    await page.evaluate(() => { window.rillLabPausePongs = false; });
+    await page.locator("#waiting").waitFor({ state: "hidden", timeout: 8000 });
+
     const stale = await page.evaluate(async () => {
       const control = window.rillLabChannels.control;
       const status = await new Promise(resolve => {
@@ -552,6 +592,15 @@ async function main() {
     });
     console.log(JSON.stringify(stale));
     if (!stale.wasStale || !stale.stillWaitingForPixels) throw Error("The viewer claimed it was live before new pixels arrived");
+    const device = page.locator(".device-main");
+    await page.locator("#disconnect").press("Enter");
+    assert.equal(await device.evaluate(button => button === document.activeElement), true);
+    await page.route("**/v1/host/**", route => route.abort());
+    await device.press("Enter");
+    await page.waitForFunction(() => document.getElementById("waiting").textContent.includes("both devices are online"));
+    assert.ok(!(await page.locator("#waiting").textContent()).includes("Showing the last image"));
+    assert.equal(await page.locator("#surface").isHidden(), true);
+    console.log("Keyboard pairing and focus, first image, stale reconnect, and host-unavailable guidance passed");
   } finally {
     shape.down = true;
     shape.epoch++;
