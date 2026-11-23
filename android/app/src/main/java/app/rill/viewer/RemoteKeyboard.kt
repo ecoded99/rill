@@ -195,7 +195,7 @@ internal fun RemoteNavigation(input: RemoteInput, modifier: Modifier) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             for ((label, description, code) in keys) TextButton(
                 modifier = Modifier.weight(1f).semantics { contentDescription = description },
-                contentPadding = PaddingValues(0.dp), onClick = { input.keyboard.stroke(code) },
+                contentPadding = PaddingValues(0.dp), onClick = { input.navigationKey(code) },
             ) { Text(label, maxLines = 1) }
         }
     }
@@ -207,9 +207,11 @@ internal fun RemoteIme(input: RemoteInput, modifier: Modifier) {
         update = { it.updateEpoch(input.keyboard.epoch) }, onRelease = { it.hide() })
 }
 
-private class RemoteImeView(context: Context, private val input: RemoteInput) : View(context) {
+internal class RemoteImeView(context: Context, private val input: RemoteInput) : View(context) {
     private val ime = context.getSystemService(InputMethodManager::class.java)
     private var epoch = input.keyboard.epoch
+    private var connection: BaseInputConnection? = null
+    private var composingBackspace = false
 
     init {
         isFocusableInTouchMode = true
@@ -218,15 +220,44 @@ private class RemoteImeView(context: Context, private val input: RemoteInput) : 
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        input.imeView = this
         requestFocus()
         post { if (isAttachedToWindow) ime.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT) }
     }
 
+    override fun onDetachedFromWindow() {
+        if (input.imeView === this) input.imeView = null
+        connection = null
+        super.onDetachedFromWindow()
+    }
+
     fun hide() { ime.hideSoftInputFromWindow(windowToken, 0) }
+
+    fun finishComposition() {
+        connection?.takeIf { it.editable?.isNotEmpty() == true }?.finishComposingText()
+    }
+
+    fun handleComposingKey(event: KeyEvent): Boolean {
+        val editor = connection ?: return false
+        if (event.keyCode == KeyEvent.KEYCODE_DEL) {
+            if (event.action == KeyEvent.ACTION_UP && composingBackspace) {
+                composingBackspace = false
+                return true
+            }
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                composingBackspace = editor.editable?.isNotEmpty() == true &&
+                    editor.deleteSurroundingTextInCodePoints(1, 0)
+                return composingBackspace
+            }
+        }
+        if (event.action == KeyEvent.ACTION_DOWN) finishComposition()
+        return false
+    }
 
     fun updateEpoch(value: Int) {
         if (value == epoch) return
         epoch = value
+        composingBackspace = false
         ime.restartInput(this)
     }
 
@@ -243,7 +274,8 @@ private class RemoteImeView(context: Context, private val input: RemoteInput) : 
             private val composing = SpannableStringBuilder().also { Selection.setSelection(it, 0) }
             override fun getEditable(): Editable = composing
 
-            private fun active() = isAttachedToWindow && input.keyboardOpen && input.keyboard.epoch == createdAt
+            private fun active() = isAttachedToWindow && input.keyboardOpen &&
+                input.keyboard.epoch == createdAt && connection === this
 
             private fun commit(text: String): Boolean {
                 if (!active()) return false
@@ -316,14 +348,8 @@ private class RemoteImeView(context: Context, private val input: RemoteInput) : 
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
-                if (!active()) return false
-                if (composing.isNotEmpty() && event.keyCode == KeyEvent.KEYCODE_DEL) {
-                    if (event.action == KeyEvent.ACTION_DOWN) deleteSurroundingTextInCodePoints(1, 0)
-                    return true
-                }
-                if (event.action == KeyEvent.ACTION_DOWN && composing.isNotEmpty()) finishComposingText()
-                return input.hardwareKey(event)
+                return active() && input.hardwareKey(event)
             }
-        }
+        }.also { connection = it }
     }
 }

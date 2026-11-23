@@ -30,6 +30,7 @@ internal class RemoteInput(
     private val heldKeys = mutableSetOf<Int>()
     var keyboardOpen by mutableStateOf(false)
         private set
+    var imeView: RemoteImeView? = null
     val keyboard = RemoteKeyQueue(
         sendText = { if (ready()) sendText(it) else null },
         sendKey = { code, down -> ready() && send("key", JSONObject().put("key", code).put("down", down)) },
@@ -37,7 +38,13 @@ internal class RemoteInput(
     )
 
     fun changeKeyboard(open: Boolean) {
+        if (!open && keyboardOpen) imeView?.finishComposition()
         keyboardOpen = open
+    }
+
+    fun navigationKey(code: Int) {
+        imeView?.finishComposition()
+        keyboard.stroke(code)
     }
 
     fun changeTouchpad(enabled: Boolean) {
@@ -95,6 +102,7 @@ internal class RemoteInput(
     fun hardwareKey(event: KeyEvent): Boolean {
         if (!touchpad && !keyboardOpen && heldKeys.isEmpty()) return false
         val code = windowsKey(event.keyCode) ?: return false
+        if (keyboardOpen && imeView?.handleComposingKey(event) == true) return true
         return when (event.action) {
             KeyEvent.ACTION_DOWN -> if (ready() && keyboard.key(code, true)) { heldKeys.add(code); true } else false
             KeyEvent.ACTION_UP -> if (heldKeys.remove(code)) { keyboard.key(code, false); true } else false
