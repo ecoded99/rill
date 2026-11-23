@@ -6,6 +6,7 @@ import "@fontsource/inter/500.css";
 import "@fontsource/inter/600.css";
 import "@fontsource/inter/700.css";
 import "./style.css";
+import { loadDevices } from "./device-store";
 import { forgetIdentity, pair, readInvite, type Remote, type Role, type Route } from "./protocol";
 import { RemoteSession, type DisplayCatalog, type DisplayChoice, type Status } from "./session";
 import { bindRemotePointerPreference } from "./viewer-preferences";
@@ -28,8 +29,8 @@ function input(id: string): HTMLInputElement { return byId<HTMLInputElement>(id)
 function button(id: string): HTMLButtonElement { return byId<HTMLButtonElement>(id); }
 function asError(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 
-const peers: Remote[] = JSON.parse(localStorage.getItem("rill-devices") ?? "[]");
-const save = () => localStorage.setItem("rill-devices", JSON.stringify(peers));
+const deviceStore = loadDevices();
+const { peers, save } = deviceStore;
 const pairDialog = byId<HTMLDialogElement>("pair-dialog");
 const display = byId<HTMLSelectElement>("display");
 const viewerDisplay = byId<HTMLSelectElement>("viewer-display");
@@ -113,6 +114,11 @@ bindRemotePointerPreference(input("show-remote-pointer"), surface);
 
 function updateDeviceList(): void {
   show("devices-empty", peers.length === 0);
+  const storageNotice = deviceStore.temporary
+    ? "Device list changes last until you close or reload Rill."
+    : deviceStore.damaged ? "Some saved devices could not be loaded. Pair them again to restore them." : "";
+  show("devices-storage", !!storageNotice);
+  text("devices-storage", storageNotice);
   byId("devices").replaceChildren(...peers.map(peer => {
     const row = document.createElement("div");
     row.className = "device" + (activeRemote?.host === peer.host ? " selected" : "");

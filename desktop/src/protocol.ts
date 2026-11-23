@@ -19,7 +19,7 @@ export function bytes(value: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/")), x => x.charCodeAt(0));
 }
 
-function routeAllowed(route: Route): boolean {
+export function routeAllowed(route: Route): boolean {
   const parsed = new URL(route.base);
   if (parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== "/") return false;
   if (route.kind === "kamatera") return parsed.protocol === "https:";
