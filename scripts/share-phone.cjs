@@ -11,8 +11,8 @@ const state = join(process.env.LOCALAPPDATA, "RillPhoneHost");
 const activeFile = join(state, "launcher.json");
 const installedHost = join(process.env.ProgramFiles, "Rill", "rill-host.exe");
 const workspaceHost = join(root, "target", "release", "rill-host.exe");
-// Windows Firewall allows the workspace build on this PC.
-const host = existsSync(workspaceHost) ? workspaceHost : installedHost;
+const overrideHost = process.env.RILL_PHONE_HOST_EXE;
+const host = overrideHost ? resolve(overrideHost) : existsSync(installedHost) ? installedHost : workspaceHost;
 const tailscale = join(process.env.ProgramFiles, "Tailscale", "tailscale.exe");
 const port = 35833;
 
@@ -25,7 +25,7 @@ function currentHost() {
   const json = execFileSync("powershell.exe", ["-NoProfile", "-Command", filter], { windowsHide: true, encoding: "utf8" }).trim();
   if (!json) return null;
   const processInfo = JSON.parse(json);
-  return [workspaceHost, installedHost].some(exe => processInfo.ExecutablePath?.toLowerCase() === exe.toLowerCase())
+  return [host, installedHost, workspaceHost].some(exe => processInfo.ExecutablePath?.toLowerCase() === exe.toLowerCase())
     && processInfo.CommandLine?.toLowerCase().includes(state.toLowerCase())
     ? record : null;
 }
@@ -48,7 +48,10 @@ async function main() {
     console.log("Signed-in sharing is off.");
     return;
   }
-  if (!existsSync(host)) throw Error("Build or install Rill on this Windows PC first.");
+  if (!existsSync(host)) {
+    throw Error(overrideHost ? "RILL_PHONE_HOST_EXE does not point to a host executable."
+      : "Build or install Rill on this Windows PC first.");
+  }
   if (!existsSync(tailscale)) throw Error("Install and connect Tailscale on this Windows PC first.");
   const ip = execFileSync(tailscale, ["ip", "-4"], { windowsHide: true, encoding: "utf8" }).trim();
   if (!/^100\.(6[4-9]|[78][0-9]|9[0-9]|1[01][0-9]|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(ip)) {

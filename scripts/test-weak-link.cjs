@@ -17,12 +17,6 @@ const startup = suite === "startup" || suite === "startup-control";
 const direct = suite !== "network" && !startup;
 const monitors = suite === "multi-monitor" || suite === "multi-monitor-view";
 const viewOnly = suite === "permissions" || suite === "multi-monitor-view";
-const interfaces = Object.values(networkInterfaces()).flat()
-  .filter(nic => nic?.family === "IPv4" && !nic.internal && !nic.address.startsWith("169.254."));
-const address = process.env.RILL_TEST_IP
-  ?? interfaces.find(nic => /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(nic.address))?.address
-  ?? interfaces[0]?.address;
-if (!address) throw Error("Set RILL_TEST_IP to a local IPv4 address.");
 const hostPort = Number(process.env.RILL_TEST_PORT ?? (viewOnly ? 35826 : direct ? 35823 : 35822));
 if (!Number.isInteger(hostPort) || hostPort < 1024 || hostPort > 65535) throw Error("Invalid test port.");
 const ports = { host: hostPort, web: 5173 };
@@ -36,7 +30,17 @@ function lossRandom() {
   return seed / 4294967296;
 }
 
-async function boundSocket() {
+function labAddress() {
+  const interfaces = Object.values(networkInterfaces()).flat()
+    .filter(nic => nic?.family === "IPv4" && !nic.internal && !nic.address.startsWith("169.254."));
+  const address = process.env.RILL_TEST_IP
+    ?? interfaces.find(nic => /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(nic.address))?.address
+    ?? interfaces[0]?.address;
+  if (!address) throw Error("Set RILL_TEST_IP to a local IPv4 address.");
+  return address;
+}
+
+async function boundSocket(address) {
   const udp = dgram.createSocket("udp4");
   await new Promise((done, reject) => {
     udp.once("error", reject);
@@ -342,14 +346,16 @@ async function monitorCases(page, topology) {
 }
 
 async function main() {
-  const toHost = await boundSocket();
-  const toViewer = await boundSocket();
-  let hostTarget, viewerTarget;
-  forward(toHost, toViewer, () => hostTarget, () => viewerTarget);
-  forward(toViewer, toHost, () => viewerTarget, () => hostTarget, true);
-  let local;
-  let browser;
+  let address, toHost, toViewer, hostTarget, viewerTarget;
+  let local, browser;
   try {
+    if (!direct) {
+      address = labAddress();
+      toHost = await boundSocket(address);
+      toViewer = await boundSocket(address);
+      forward(toHost, toViewer, () => hostTarget, () => viewerTarget);
+      forward(toViewer, toHost, () => viewerTarget, () => hostTarget, true);
+    }
     browser = await chromium.launch({
       channel: "msedge",
       headless: true,
@@ -373,10 +379,12 @@ async function main() {
     local = startHost(viewOnly || suite === "startup" ? "--view-invite" : "--control-invite",
       direct ? ["--cap-kbps", "128"] : [], fixture);
     const invitation = await local.code;
-    await page.exposeFunction("rillLabEndpoint", (side, real) => {
-      if (side === "host") hostTarget = real;
-      if (side === "viewer") viewerTarget = real;
-    });
+    if (!direct) {
+      await page.exposeFunction("rillLabEndpoint", (side, real) => {
+        if (side === "host") hostTarget = real;
+        if (side === "viewer") viewerTarget = real;
+      });
+    }
     await page.addInitScript(({ ip, hostPort, viewerPort, direct, startup, monitors }) => {
       const Rtc = window.RTCPeerConnection;
       window.rillLabPeers = [];
@@ -434,7 +442,7 @@ async function main() {
           return { type: description.type, sdp: rewrite(description.sdp, "viewer") };
         }
       };
-    }, { ip: address, hostPort: toHost.address().port, viewerPort: toViewer.address().port, direct, startup, monitors });
+    }, { ip: address, hostPort: toHost?.address().port, viewerPort: toViewer?.address().port, direct, startup, monitors });
     await page.goto("http://127.0.0.1:" + ports.web);
     if (startup) await page.evaluate(recordFirstPicture);
     await page.locator("#empty-pair").click();
@@ -463,7 +471,7 @@ async function main() {
         status: document.getElementById("remote-status").textContent,
         pairError: document.getElementById("pair-error").textContent || undefined };
     });
-    const throughShim = observed.pairs.some(pair => pair.port === toHost.address().port);
+    const throughShim = Boolean(toHost && observed.pairs.some(pair => pair.port === toHost.address().port));
     console.log(JSON.stringify({ attached: !!attached, throughShim, ...observed, datagrams: measurements,
       hostPort: hostTarget?.port, viewerPort: viewerTarget?.port }));
     if (!attached || (!direct && !throughShim)) {
@@ -546,8 +554,8 @@ async function main() {
     shape.epoch++;
     await browser?.close();
     local?.host.kill();
-    toHost.close();
-    toViewer.close();
+    toHost?.close();
+    toViewer?.close();
   }
 }
 

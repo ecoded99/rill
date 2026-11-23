@@ -26,6 +26,8 @@ The desktop viewer's display picker and Android's **Shared display** menu can sw
 
 The machine-wide Windows installer registers a console broker and a separate network service. Once you start sharing through the service, Rill saves the host configuration for the next boot. Windows handles sign-in and unlock on the physical console. The host needs to be powered on, Windows needs a working network, and the Tailscale path needs [Run unattended](https://tailscale.com/docs/how-to/run-unattended). Use a test PC for the first reboot and unlock trial.
 
+Windows Firewall saves application rules for a full executable path and network profile. A host built in another worktree can therefore need separate approval. Reusing the same installed path lets upgrades match that rule. The signed-in phone-sharing script prefers the installed Rill host. Set `RILL_PHONE_HOST_EXE` to test a specific build and keep that override when refreshing or stopping it. [Windows Firewall rules](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/rules)
+
 With the phone connected to the network you want to test, run `tailscale ping <phone-name>` on the PC. A publicly routed or local IP endpoint in the reply indicates a direct path. `via DERP` indicates a Tailscale relay. If the path stays on DERP, run `tailscale netcheck` on the PC. On a router with a reachable public IPv4 address, forwarding Tailscale's actual UDP listening port to the PC can improve the chance of a direct connection. Tailscale on Windows defaults to UDP 41641. A Kamatera relay can help when direct UDP is unavailable and its route is faster than DERP. [Tailscale connection types](https://tailscale.com/docs/reference/connection-types) and [Tailscale firewall ports](https://tailscale.com/docs/reference/faq/firewall-ports).
 
 ## Kamatera
@@ -51,7 +53,7 @@ Run `cargo test --locked --release -p rill-protocol -p rill-host` for adaptation
 
 The Windows lab uses a synthetic desktop with a clickable color target. From the project root, build `rill-host`, run `npm.cmd --prefix desktop ci`, and start `npm.cmd --prefix desktop run dev -- --port 5173 --strictPort`. In a second shell, run `node scripts/test-weak-link.cjs network`. The script uses installed Microsoft Edge and forwards the encrypted WebRTC datagrams through two local UDP sockets. It applies the bandwidth limit and packet loss in each direction, with 300 ms of base round-trip delay. Set `RILL_TEST_HOST_EXE` if the host executable is outside the workspace build directory, or `RILL_TEST_IP` to choose a different local IPv4 interface.
 
-Run the same script with `freshness` to verify that the last image stays marked stale until a new one arrives, or `permissions` to check that a viewing grant cannot control the host and a used invite cannot pair a second device.
+Run the same script with `freshness` to verify that the last image stays marked stale until a new one arrives, or `permissions` to check that a viewing grant cannot control the host and a used invite cannot pair a second device. These direct tests skip the Node UDP shaper. Rill and the browser still use WebRTC sockets for the session.
 
 | Release test | Expected result |
 |---|---|
