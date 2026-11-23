@@ -37,7 +37,9 @@ const canvas = byId<HTMLCanvasElement>("patch-canvas");
 const context = canvas.getContext("2d")!;
 let activeHost: HostStatus | null = null;
 let activeRemote: Remote | null = null;
-let inviteCode = "";
+const invitationLifetime = 5 * 60_000;
+let invitation = { code: "", expires: 0, request: 0, pending: false, trigger: null as HTMLButtonElement | null };
+let sharingAction: "start" | "stop" | null = null;
 let session: RemoteSession | null = null;
 let status: Status | null = null;
 let displayedSource: string | undefined;
@@ -119,14 +121,9 @@ byId<HTMLFormElement>("pair-form").onsubmit = async event => {
   try {
     const field = byId<HTMLTextAreaElement>("pair-code");
     const invite = await readInvite(field.value);
-    const existing = peers.find(peer => peer.host === invite.host);
-    if (existing) {
-      // A locally forgotten or revoked device needs a fresh key for a new grant.
-      await forgetIdentity(existing.host);
-      peers.splice(peers.indexOf(existing), 1);
-      save();
-    }
     const peer = await pair(invite, input("pair-name").value);
+    const existing = peers.findIndex(entry => entry.host === peer.host);
+    if (existing >= 0) peers.splice(existing, 1);
     peers.unshift(peer);
     save();
     field.value = "";
@@ -473,18 +470,14 @@ async function refreshHost(): Promise<void> {
   if (!isTauri()) return;
   const previous = activeHost;
   activeHost = await invoke<HostStatus | null>("host_status");
+  updateHostActions();
   if (JSON.stringify(previous) === JSON.stringify(activeHost)) return;
   const running = !!activeHost;
-  button("host-toggle").textContent = running ? "Stop sharing" : "Start sharing";
   byId("host-indicator").classList.toggle("on", running);
   const indicator = byId("host-indicator");
   indicator.lastChild!.textContent = running ? "Sharing on" : "Sharing off";
   for (const id of ["host-label", "ip", "relay-url", "relay-token"]) input(id).disabled = running;
-  for (const id of ["invite-windows", "invite-android"]) button(id).disabled = !running;
-  if (!running) {
-    inviteCode = "";
-    show("invitation", false);
-  }
+  if (!running) withdrawInvite();
   const choices = activeHost?.displays ?? [];
   const previousValue = choices.some(item => item.id === display.value) ? display.value : choices[0]?.id;
   const selected = activeHost?.selected_display === undefined ? previousValue : activeHost.selected_display;
@@ -516,13 +509,29 @@ async function refreshHost(): Promise<void> {
   if (!paired.childElementCount) paired.textContent = "No devices paired.";
 }
 
+function updateHostActions(): void {
+  const running = !!activeHost;
+  const toggle = button("host-toggle");
+  const label = sharingAction === "start" ? "Starting sharing…" : sharingAction === "stop" ? "Stopping sharing…"
+    : running ? "Stop sharing" : "Start sharing";
+  if (toggle.textContent !== label) toggle.textContent = label;
+  toggle.disabled = sharingAction !== null;
+  for (const id of ["invite-windows", "invite-android"]) {
+    button(id).disabled = !running || sharingAction !== null || invitation.pending;
+  }
+}
+
 button("host-toggle").onclick = async () => {
-  const control = button("host-toggle");
-  control.disabled = true;
+  if (sharingAction) return;
+  sharingAction = activeHost ? "stop" : "start";
+  updateHostActions();
   text("host-error", "");
   try {
     if (!isTauri()) throw new Error("Open the Windows app to share this PC.");
-    if (activeHost) await invoke("stop_host");
+    if (activeHost) {
+      withdrawInvite();
+      await invoke("stop_host");
+    }
     else {
       const relay = input("relay-url").value.trim();
       const config: HostConfig = {
@@ -533,7 +542,11 @@ button("host-toggle").onclick = async () => {
     }
     await refreshHost();
   } catch (error) { text("host-error", asError(error)); }
-  finally { control.disabled = false; }
+  finally {
+    sharingAction = null;
+    updateHostActions();
+    if (document.activeElement === document.body) button("host-toggle").focus();
+  }
 };
 display.onchange = async () => {
   text("host-error", "");
@@ -546,35 +559,112 @@ display.onchange = async () => {
   catch (error) { text("host-error", asError(error)); }
 };
 
-async function createInvite(role: Role): Promise<void> {
-  text("host-error", "");
-  try {
-    inviteCode = await invoke<string>("invite_device", { role });
-    const qr = byId<HTMLCanvasElement>("invite-qr");
-    qr.hidden = false;
-    await QRCode.toCanvas(qr, inviteCode, { width: 208, margin: 3, errorCorrectionLevel: "M" });
-    text("copy-status", role === "view" ? "Scan in Rill for Android or paste the code." : "Paste the code into Rill on your other PC.");
-    show("invitation", true);
-  } catch (error) { text("host-error", asError(error)); }
+function withdrawInvite(message = ""): void {
+  const { request, trigger } = invitation;
+  invitation = { code: "", expires: 0, request: request + 1, pending: false, trigger: null };
+  const copyFocused = byId("invitation").contains(document.activeElement);
+  show("invitation", false);
+  const code = byId<HTMLTextAreaElement>("invite-code");
+  code.value = "";
+  show("invite-code", false);
+  show("invite-code-label", false);
+  text("copy-status", message);
+  updateHostActions();
+  if (copyFocused) {
+    const retry = trigger ?? button("invite-android");
+    (retry.disabled ? button("host-toggle") : retry).focus();
+  }
 }
-button("invite-windows").onclick = () => void createInvite("control");
-button("invite-android").onclick = () => void createInvite("view");
+
+function expireInvite(): boolean {
+  if (!invitation.code || Date.now() < invitation.expires) return false;
+  withdrawInvite("Pairing code expired. Generate a new code.");
+  return true;
+}
+
+async function createInvite(role: Role, trigger: HTMLButtonElement): Promise<void> {
+  if (!activeHost || sharingAction || invitation.pending) return;
+  withdrawInvite("Generating pairing code…");
+  const request = invitation.request;
+  const expires = Date.now() + invitationLifetime;
+  invitation.pending = true;
+  invitation.trigger = trigger;
+  updateHostActions();
+  try {
+    const code = await invoke<string>("invite_device", { role });
+    if (request !== invitation.request) return;
+    const details = await readInvite(code);
+    if (details.role !== role) throw new Error("The host created a code with a different permission.");
+    const rendered = document.createElement("canvas");
+    await QRCode.toCanvas(rendered, code, { scale: 5, margin: 4, errorCorrectionLevel: "M" });
+    if (request !== invitation.request) return;
+    if (Date.now() >= expires) {
+      withdrawInvite("Pairing code expired. Generate a new code.");
+      return;
+    }
+    const qr = byId<HTMLCanvasElement>("invite-qr");
+    qr.width = rendered.width;
+    qr.height = rendered.height;
+    const context = qr.getContext("2d");
+    if (!context) throw new Error("Could not display the QR code.");
+    context.drawImage(rendered, 0, 0);
+    const permission = role === "view" ? "View only" : "Full control";
+    qr.setAttribute("aria-label", permission + " pairing QR code");
+    invitation = { code, expires, request, pending: false, trigger };
+    const localOnly = details.routes.every(route => new URL(route.base).hostname === "127.0.0.1");
+    text("copy-status", permission + (localOnly
+      ? " · This code is local to this PC. To pair another device, set up Tailscale or a relay and restart sharing."
+      : " · Scan in Rill for Android or copy the pairing code."));
+    show("invitation", true);
+    if (document.activeElement === trigger || document.activeElement === document.body) button("copy-invite").focus();
+  } catch (error) {
+    if (request !== invitation.request) return;
+    text("copy-status", asError(error) + " Try generating the pairing code again.");
+    invitation.pending = false;
+    updateHostActions();
+    if (document.activeElement === document.body) trigger.focus();
+  } finally {
+    if (request === invitation.request) {
+      invitation.pending = false;
+      updateHostActions();
+    }
+  }
+}
+button("invite-windows").onclick = () => void createInvite("control", button("invite-windows"));
+button("invite-android").onclick = () => void createInvite("view", button("invite-android"));
 button("copy-invite").onclick = async () => {
-  if (inviteCode) {
-    try { await navigator.clipboard.writeText(inviteCode); text("copy-status", "Pairing code copied."); }
-    catch (error) { text("copy-status", asError(error)); }
+  if (expireInvite() || !invitation.code) return;
+  const { request, code } = invitation;
+  try {
+    await navigator.clipboard.writeText(code);
+    if (request === invitation.request) text("copy-status", "Pairing code copied.");
+  } catch {
+    if (request !== invitation.request || expireInvite()) return;
+    const field = byId<HTMLTextAreaElement>("invite-code");
+    field.value = code;
+    show("invite-code", true);
+    show("invite-code-label", true);
+    field.focus();
+    field.select();
+    text("copy-status", "Clipboard access is unavailable. Copy the selected code.");
   }
 };
 
 updateDeviceList();
 fit();
 if (isTauri()) {
+  const label = input("host-label");
+  const ip = input("ip");
+  const originalLabel = label.value;
+  const originalIp = ip.value;
   invoke<HostConfig>("default_config").then(config => {
-    input("host-label").value = config.label;
-    input("ip").value = config.tailnet ?? "";
+    if (label.value === originalLabel) label.value = config.label;
+    if (ip.value === originalIp) ip.value = config.tailnet ?? "";
   }).catch(error => text("host-error", asError(error)));
+  void refreshHost().catch(error => text("host-error", asError(error)));
 }
 window.setInterval(() => {
+  expireInvite();
   void refreshHost().catch(() => {});
   if (status?.mode === "video" && waiting.hidden && currentPicture && performance.now() - currentPicture > 3200) {
     showWarning("Waiting for a fresh image…");

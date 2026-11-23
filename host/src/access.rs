@@ -316,6 +316,34 @@ mod tests {
         assert!(host.pair(&call).is_err());
         assert_eq!(host.devices()[0].role, Role::View);
 
+        let invite_id = fingerprint(&secret);
+        let unused_key = new_key();
+        call.public_key = public_key(&unused_key);
+        call.action = "challenge".into();
+        call.nonce = token();
+        let challenge: serde_json::Value = decode(&host.challenge(&call)?.data)?;
+        call.nonce = challenge["challenge"].as_str().unwrap().into();
+        call.action = "pair".into();
+        call.data = encode(json!({"label":"Android","invite_id":invite_id}))?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&secret)?;
+        mac.update(&call.signing_bytes(&host.id));
+        call.proof = b64(mac.finalize().into_bytes());
+        let original_expiry = host.invites[&invite_id].expires;
+        host.invites.get_mut(&invite_id).unwrap().expires = Instant::now();
+        assert_eq!(host.pair(&call).unwrap_err().to_string(), "pairing code expired");
+        assert_eq!(host.devices().len(), 1);
+        host.invites.get_mut(&invite_id).unwrap().expires = original_expiry;
+        let reply = host.pair(&call)?;
+        let approved: Device = decode(&reply.data)?;
+        let signed_message = format!("rill/1/reply\n{}\n{}\n{}\n{}", host.id, call.action, call.nonce, reply.data);
+        let signature = Signature::from_slice(&unb64(&reply.proof)?)?;
+        use p256::ecdsa::signature::Verifier;
+        host.key.verifying_key().verify(signed_message.as_bytes(), &signature)?;
+        assert_eq!(approved.role, Role::Control);
+        assert!(host.pair(&call).is_err());
+        host.revoke(&approved.id)?;
+
+        call.public_key = public_key(&key);
         call.action = "challenge".into();
         call.nonce = token();
         let challenge: serde_json::Value = decode(&host.challenge(&call)?.data)?;
