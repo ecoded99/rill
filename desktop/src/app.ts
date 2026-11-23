@@ -476,9 +476,6 @@ async function refreshHost(): Promise<void> {
   updateHostActions();
   if (JSON.stringify(previous) === JSON.stringify(activeHost)) return;
   const running = !!activeHost;
-  byId("host-indicator").classList.toggle("on", running);
-  const indicator = byId("host-indicator");
-  indicator.lastChild!.textContent = running ? "Sharing on" : "Sharing off";
   for (const id of ["host-label", "ip", "relay-url", "relay-token"]) input(id).disabled = running;
   if (!running) withdrawInvite();
   const choices = activeHost?.displays ?? [];
@@ -519,6 +516,10 @@ function updateHostActions(): void {
     : running ? "Stop sharing" : "Start sharing";
   if (toggle.textContent !== label) toggle.textContent = label;
   toggle.disabled = sharingAction !== null;
+  const indicator = byId("host-indicator");
+  indicator.classList.toggle("on", running);
+  const status = sharingAction ? label : running ? "Sharing on" : "Sharing off";
+  if (indicator.lastChild!.textContent !== status) indicator.lastChild!.textContent = status;
   for (const id of ["invite-windows", "invite-android"]) {
     button(id).disabled = !running || sharingAction !== null || invitation.pending;
   }

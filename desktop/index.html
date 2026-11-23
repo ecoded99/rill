@@ -13,7 +13,7 @@
         <button id="connect-tab" class="nav active" aria-current="page" type="button">Connect</button>
         <button id="host-tab" class="nav" type="button">Share this PC</button>
       </nav>
-      <span id="host-indicator" class="indicator"><span class="dot"></span>Sharing off</span>
+      <span id="host-indicator" class="indicator" role="status"><span class="dot"></span>Sharing off</span>
     </header>
     <main class="workspace">
       <section id="connect-panel" class="workspace-page">
@@ -69,7 +69,7 @@
           <section class="card">
             <h2>Pair a device</h2>
             <p class="muted">A pairing code can be used once and expires in five minutes.</p>
-            <div class="tools" id="invite-actions" aria-describedby="copy-status">
+            <div class="tools" role="group" aria-label="Pairing permissions" aria-describedby="copy-status">
               <button id="invite-windows" class="button" type="button" disabled>Full control</button>
               <button id="invite-android" class="button" type="button" disabled>Android viewer</button>
             </div>
