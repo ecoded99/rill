@@ -7,6 +7,7 @@ import "@fontsource/inter/700.css";
 import "./style.css";
 import { forgetIdentity, pair, readInvite, type Remote, type Role, type Route } from "./protocol";
 import { RemoteSession, type DisplayCatalog, type DisplayChoice, type Status } from "./session";
+import { bindRemotePointerPreference } from "./viewer-preferences";
 
 type HostStatus = {
   name: string; endpoints: Route[]; viewers: number; relay_online: boolean; direct_online: boolean; starts_at_boot: boolean;
@@ -55,6 +56,8 @@ let focus = { x: 0.5, y: 0.5 };
 let pinRequested = false;
 let pinEnabled = false;
 let lastDiagnostics = "";
+
+bindRemotePointerPreference(input("show-remote-pointer"), surface);
 
 function updateDeviceList(): void {
   show("devices-empty", peers.length === 0);
