@@ -1,0 +1,65 @@
+services:
+  rendezvous:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      RILL_LISTEN: 127.0.0.1:${RILL_SIGNAL_INTERNAL_PORT:-47851}
+      RILL_RELAY_TOKEN: ${RILL_RELAY_TOKEN:?Set the host enrollment token}
+      RILL_TURN_SECRET: ${RILL_TURN_SECRET:?Set the TURN credential secret}
+      RILL_TURN_URLS: turn:${RILL_TURN_HOST:?Set the TURN hostname}:${RILL_TURN_UDP_PORT:-3478}?transport=udp,turns:${RILL_TURN_HOST}:${RILL_TURN_TLS_PORT:-5349}?transport=tcp
+    read_only: true
+    security_opt: [no-new-privileges:true]
+  https:
+    image: caddy:2-alpine
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      RILL_SIGNAL_HOST: ${RILL_SIGNAL_HOST:?Set the signaling hostname}
+      RILL_SIGNAL_INTERNAL_PORT: ${RILL_SIGNAL_INTERNAL_PORT:-47851}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+      - caddy_config:/config
+    depends_on: [rendezvous]
+    profiles: [standalone]
+  turn:
+    image: coturn/coturn:4.7.0
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ${RILL_TURN_CERT_DIR:?Mount the TURN TLS certificate directory}:/turn-tls:ro
+    command:
+      - --log-file=stdout
+      - --no-cli
+      - --fingerprint
+      - --use-auth-secret
+      - --static-auth-secret=${RILL_TURN_SECRET}
+      - --realm=${RILL_TURN_HOST}
+      - --listening-ip=${RILL_TURN_IPV4:?Set the VPS IPv4 address}
+      - --relay-ip=${RILL_TURN_IPV4}
+      - --listening-port=${RILL_TURN_UDP_PORT:-3478}
+      - --tls-listening-port=${RILL_TURN_TLS_PORT:-5349}
+      - --min-port=${RILL_TURN_MIN_PORT:-49160}
+      - --max-port=${RILL_TURN_MAX_PORT:-49230}
+      - --cert=/turn-tls/fullchain.pem
+      - --pkey=/turn-tls/privkey.pem
+      - --no-tlsv1
+      - --no-tlsv1_1
+      - --no-dtls
+      - --no-multicast-peers
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --user-quota=16
+      - --total-quota=64
+    security_opt: [no-new-privileges:true]
+volumes:
+  certificates:
+  caddy_config:

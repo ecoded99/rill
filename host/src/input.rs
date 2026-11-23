@@ -1,0 +1,240 @@
+use crate::screen::Geometry;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Input {
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Button {
+        x: f32,
+        y: f32,
+        button: u8,
+        down: bool,
+    },
+    Scroll {
+        x: f32,
+        y: f32,
+        dy: i32,
+    },
+    Key {
+        key: u16,
+        down: bool,
+    },
+    Release,
+}
+
+#[derive(Default)]
+pub struct HeldInput {
+    keys: HashSet<u16>,
+    buttons: HashSet<u8>,
+    #[cfg(windows)]
+    service: Option<crate::boot::InputProxy>,
+}
+
+impl HeldInput {
+    #[cfg(windows)]
+    pub fn for_service() -> Self {
+        Self {
+            service: Some(crate::boot::InputProxy::start()),
+            keys: HashSet::new(),
+            buttons: HashSet::new(),
+        }
+    }
+
+    pub fn apply(&mut self, action: Input, display: Geometry, synthetic: bool) {
+        if synthetic {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(service) = &self.service {
+            service.send(action, display);
+            return;
+        }
+        match action {
+            Input::Move { x, y } => native::position(display, x, y),
+            Input::Button { x, y, button, down } if button < 3 => {
+                if native::position_valid(display, x, y) && native::button(button, down) {
+                    if down {
+                        self.buttons.insert(button);
+                    } else {
+                        self.buttons.remove(&button);
+                    }
+                }
+            }
+            Input::Scroll { x, y, dy } => {
+                if native::position_valid(display, x, y) {
+                    native::scroll(dy.clamp(-480, 480));
+                }
+            }
+            Input::Key { key, down } if (1..=254).contains(&key) => {
+                if native::key(key, down) {
+                    if down {
+                        self.keys.insert(key);
+                    } else {
+                        self.keys.remove(&key);
+                    }
+                }
+            }
+            Input::Release => self.release(),
+            _ => {}
+        }
+    }
+
+    pub fn release(&mut self) {
+        #[cfg(windows)]
+        if let Some(service) = &self.service {
+            service.reset();
+            return;
+        }
+        for key in self.keys.drain() {
+            native::key(key, false);
+        }
+        for button in self.buttons.drain() {
+            native::button(button, false);
+        }
+    }
+}
+
+impl Drop for HeldInput {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(windows)]
+mod native {
+    use super::Geometry;
+    use std::mem::size_of;
+    use windows::Win32::UI::{
+        HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        },
+    };
+
+    pub fn position(display: Geometry, x: f32, y: f32) {
+        position_valid(display, x, y);
+    }
+
+    pub fn position_valid(display: Geometry, x: f32, y: f32) -> bool {
+        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+            return false;
+        }
+        let (left, top, width, height) = unsafe {
+            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let bounds = (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            );
+            if !previous.0.is_null() {
+                SetThreadDpiAwarenessContext(previous);
+            }
+            bounds
+        };
+        if width <= 1 || height <= 1 {
+            return false;
+        }
+        let display_x = display.left - left + (x * (display.width - 1) as f32).round() as i32;
+        let display_y = display.top - top + (y * (display.height - 1) as f32).round() as i32;
+        let absolute_x =
+            (i64::from(display_x) * 65_535 / i64::from(width - 1)).clamp(0, 65_535) as i32;
+        let absolute_y =
+            (i64::from(display_y) * 65_535 / i64::from(height - 1)).clamp(0, 65_535) as i32;
+        mouse(
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            0,
+            absolute_x,
+            absolute_y,
+        )
+    }
+
+    pub fn button(button: u8, down: bool) -> bool {
+        let flags = match (button, down) {
+            (0, true) => MOUSEEVENTF_LEFTDOWN,
+            (0, false) => MOUSEEVENTF_LEFTUP,
+            (1, true) => MOUSEEVENTF_MIDDLEDOWN,
+            (1, false) => MOUSEEVENTF_MIDDLEUP,
+            (2, true) => MOUSEEVENTF_RIGHTDOWN,
+            (2, false) => MOUSEEVENTF_RIGHTUP,
+            _ => return false,
+        };
+        mouse(flags, 0, 0, 0)
+    }
+
+    pub fn scroll(dy: i32) {
+        mouse(MOUSEEVENTF_WHEEL, dy as u32, 0, 0);
+    }
+
+    fn mouse(flags: MOUSE_EVENT_FLAGS, data: u32, x: i32, y: i32) -> bool {
+        send(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: x,
+                    dy: y,
+                    mouseData: data,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        })
+    }
+
+    pub fn key(key: u16, down: bool) -> bool {
+        let scan = unsafe { MapVirtualKeyW(u32::from(key), MAPVK_VK_TO_VSC_EX) };
+        let mut flags = if scan == 0 {
+            KEYBD_EVENT_FLAGS(0)
+        } else {
+            KEYEVENTF_SCANCODE
+        };
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        if scan & 0xff00 == 0xe000 {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        send(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: if scan == 0 {
+                        VIRTUAL_KEY(key)
+                    } else {
+                        VIRTUAL_KEY(0)
+                    },
+                    wScan: (scan & 0xff) as u16,
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        })
+    }
+
+    fn send(input: INPUT) -> bool {
+        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
+    }
+}
+
+#[cfg(not(windows))]
+mod native {
+    use super::Geometry;
+    pub fn position(_: Geometry, _: f32, _: f32) {}
+    pub fn position_valid(_: Geometry, _: f32, _: f32) -> bool {
+        false
+    }
+    pub fn button(_: u8, _: bool) -> bool {
+        false
+    }
+    pub fn scroll(_: i32) {}
+    pub fn key(_: u16, _: bool) -> bool {
+        false
+    }
+}

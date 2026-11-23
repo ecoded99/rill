@@ -1,0 +1,3 @@
+{$RILL_SIGNAL_HOST} {
+    reverse_proxy 127.0.0.1:{$RILL_SIGNAL_INTERNAL_PORT}
+}

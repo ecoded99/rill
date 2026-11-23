@@ -1,0 +1,15 @@
+.git
+target
+dist
+desktop/node_modules
+desktop/dist
+desktop/src-tauri/binaries
+desktop/src-tauri/gen
+android
+.rill-test
+.playwright-cli
+output
+**/.env
+*.key
+*.keystore
+*.jks

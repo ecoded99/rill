@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#101619" />
+    <title>Rill · Remote desktop</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand"><span class="brandmark" aria-hidden="true"></span><span>Rill</span></div>
+      <nav aria-label="Workspace">
+        <button id="connect-tab" class="nav active" aria-current="page" type="button">Connect</button>
+        <button id="host-tab" class="nav" type="button">Share this PC</button>
+      </nav>
+      <span id="host-indicator" class="indicator"><span class="dot"></span>Sharing off</span>
+    </header>
+    <main class="workspace">
+      <section id="connect-panel" class="workspace-page">
+        <aside class="sidebar">
+          <div class="sidebar-head"><h1>Devices</h1><button id="open-pair" class="button compact" type="button">Add</button></div>
+          <div id="devices" class="device-list"></div>
+          <p id="devices-empty" class="muted">Your paired PCs appear here.</p>
+        </aside>
+        <section id="viewer" class="viewer" aria-label="Remote desktop">
+          <header class="session-bar" id="session-bar" hidden>
+            <div><strong id="remote-name"></strong><div id="remote-status" class="muted small" role="status">Connecting…</div></div>
+            <button id="disconnect" class="button" type="button">Disconnect</button>
+          </header>
+          <div id="viewport" class="viewport">
+            <div id="empty-view" class="empty-view">
+              <div class="monitor-mark" aria-hidden="true"><i></i><i></i><i></i></div>
+              <h2>Connect to a PC</h2>
+              <p>Pair with a Windows PC to see its desktop here.</p>
+              <button id="empty-pair" class="button primary" type="button">Add a device</button>
+            </div>
+            <div id="surface" class="surface" tabindex="0" aria-label="Remote screen" hidden>
+              <video id="remote-video" autoplay playsinline muted></video>
+              <canvas id="patch-canvas" hidden></canvas>
+              <span id="cursor" class="remote-pointer" aria-hidden="true" hidden></span>
+            </div>
+            <div id="waiting" class="waiting" role="status" hidden></div>
+          </div>
+          <footer id="session-tools" class="session-tools" hidden>
+            <div class="tools"><button id="zoom-out" type="button" class="button compact" aria-label="Zoom out">−</button><button id="zoom-in" type="button" class="button compact" aria-label="Zoom in">+</button><button id="zoom-fit" type="button" class="button compact">Fit</button><button id="pin" type="button" class="button compact" aria-pressed="false">Pin area</button></div>
+            <span id="route" class="muted small" aria-live="polite"></span>
+          </footer>
+        </section>
+      </section>
+      <section id="host-panel" class="host-page" hidden>
+        <div class="host-top"><div><h1>Share this PC</h1><p class="muted">Pair the devices you want to connect.</p></div><button id="host-toggle" type="button" class="button primary">Start sharing</button></div>
+        <p id="host-error" class="error" role="alert"></p>
+        <div class="host-grid">
+          <section class="card">
+            <h2>Connection</h2>
+            <label for="host-label">PC name</label><input id="host-label" maxlength="48" autocomplete="off" />
+            <label for="ip">Tailscale IP</label><input id="ip" placeholder="100.x.x.x" autocomplete="off" />
+            <details id="relay-settings"><summary>Kamatera relay</summary>
+              <label for="relay-url">HTTPS address</label><input id="relay-url" type="url" placeholder="https://rill.example.com" />
+              <label for="relay-token">Deployment token</label><input id="relay-token" type="password" autocomplete="off" />
+            </details>
+            <label for="display">Shared display</label><select id="display" disabled></select>
+            <p id="listeners" class="muted small"></p>
+          </section>
+          <section class="card">
+            <h2>Pair a device</h2>
+            <p class="muted">A pairing code can be used once and expires in five minutes.</p>
+            <div class="tools">
+              <button id="invite-windows" class="button" type="button" disabled>Windows controller</button>
+              <button id="invite-android" class="button" type="button" disabled>Android viewer</button>
+            </div>
+            <div id="invitation" class="invitation" hidden>
+              <canvas id="invite-qr" aria-label="Android pairing code"></canvas>
+              <button id="copy-invite" class="button primary" type="button">Copy pairing code</button>
+              <p id="copy-status" class="muted small" role="status"></p>
+            </div>
+            <h3>Paired devices</h3>
+            <div id="paired" class="paired-list"></div>
+          </section>
+        </div>
+      </section>
+    </main>
+    <dialog id="pair-dialog">
+      <form id="pair-form">
+        <h2>Add a device</h2>
+        <p class="muted">Paste the pairing code from the PC you want to connect to.</p>
+        <label for="pair-name">This device’s name</label><input id="pair-name" maxlength="48" required value="Windows controller" />
+        <label for="pair-code">Pairing code</label><textarea id="pair-code" rows="3" autocomplete="off" spellcheck="false" required></textarea>
+        <p id="pair-error" class="error" role="alert"></p>
+        <div class="dialog-actions"><button type="button" class="button" id="cancel-pair">Cancel</button><button class="button primary" id="confirm-pair">Pair device</button></div>
+      </form>
+    </dialog>
+    <script type="module" src="/src/app.ts"></script>
+  </body>
+</html>

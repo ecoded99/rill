@@ -1,0 +1,1009 @@
+//! The Windows Service Control Manager starts two services. The network
+//! worker runs as LocalService. A local-only broker owns the console helper.
+
+use crate::{
+    Host, HostConfig,
+    access::replace,
+    input::{HeldInput, Input},
+    screen::{Display, Frame, Geometry, Screen},
+};
+use anyhow::{Context, Result, ensure};
+use rill_protocol::Role;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    ffi::{OsStr, OsString, c_void},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::PathBuf,
+    ptr::{null, null_mut},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
+use windows_service::{
+    define_windows_service,
+    service::{
+        Service, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceDependency,
+        ServiceErrorControl, ServiceExitCode, ServiceInfo, ServiceSidType, ServiceStartType,
+        ServiceState, ServiceStatus, ServiceType,
+    },
+    service_control_handler::{self, ServiceControlHandlerResult},
+    service_dispatcher,
+    service_manager::{ServiceManager, ServiceManagerAccess},
+};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        WAIT_OBJECT_0,
+    },
+    Security::{
+        AdjustTokenPrivileges,
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
+        },
+        DuplicateTokenEx, GetTokenInformation, IsWellKnownSid, LookupPrivilegeValueW,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED,
+        SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES,
+        TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser, WELL_KNOWN_SID_TYPE,
+        WinBuiltinAdministratorsSid, WinLocalServiceSid, WinLocalSystemSid,
+    },
+    Storage::FileSystem::{
+        CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    },
+    System::{
+        Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+        },
+        RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
+        StationsAndDesktops::{
+            CloseDesktop, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetThreadDesktop,
+            OpenInputDesktop, SetThreadDesktop,
+        },
+        Threading::{
+            CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
+            GetCurrentThreadId, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW,
+            TerminateProcess, WaitForSingleObject,
+        },
+    },
+};
+
+const BROKER: &str = "RillConsole";
+const TRANSPORT: &str = "RillTransport";
+const ADMIN: &str = r"\\.\pipe\Rill.Management.1";
+const FRAMES: &str = r"\\.\pipe\Rill.Display.1";
+const INPUT: &str = r"\\.\pipe\Rill.Input.1";
+// The deterministic service SID for the SCM name RillTransport.
+const TRANSPORT_SID: &str = "S-1-5-80-3601825723-897998506-2004219396-3335432892-1408147520";
+
+fn service_acl() -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;{TRANSPORT_SID})")
+}
+
+fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
+    value.as_ref().encode_wide().chain(Some(0)).collect()
+}
+
+fn system_data() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("ProgramData").context("ProgramData is unavailable")?)
+            .join("Rill"),
+    )
+}
+
+fn read_message<T: DeserializeOwned>(pipe: &mut File) -> Result<T> {
+    let mut length = [0; 4];
+    pipe.read_exact(&mut length)?;
+    let size = u32::from_le_bytes(length) as usize;
+    ensure!(size <= 64 * 1024, "local message too large");
+    let mut data = vec![0; size];
+    pipe.read_exact(&mut data)?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
+fn write_message<T: Serialize>(pipe: &mut File, value: &T) -> Result<()> {
+    let data = serde_json::to_vec(value)?;
+    ensure!(data.len() <= 64 * 1024, "local message too large");
+    pipe.write_all(&(data.len() as u32).to_le_bytes())?;
+    pipe.write_all(&data)?;
+    Ok(())
+}
+
+fn server(name: &str, descriptor: &str) -> Result<File> {
+    unsafe {
+        let mut acl: PSECURITY_DESCRIPTOR = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(descriptor).as_ptr(),
+            1,
+            &mut acl,
+            null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: acl,
+            bInheritHandle: 0,
+        };
+        let pipe = CreateNamedPipeW(
+            wide(name).as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            65536,
+            65536,
+            1000,
+            &attributes,
+        );
+        LocalFree(acl);
+        if pipe == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+        let file = File::from_raw_handle(pipe);
+        if ConnectNamedPipe(pipe, null_mut()) == 0 && GetLastError() != ERROR_PIPE_CONNECTED {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(file)
+    }
+}
+
+fn client(name: &str, owner: WELL_KNOWN_SID_TYPE) -> Result<File> {
+    unsafe {
+        WaitNamedPipeW(wide(name).as_ptr(), 400);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
+        .open(name)?;
+    unsafe {
+        let mut sid: PSID = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        let result = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut sid,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        let authorized = result == 0 && !sid.is_null() && IsWellKnownSid(sid, owner) != 0;
+        if !descriptor.is_null() {
+            LocalFree(descriptor);
+        }
+        ensure!(authorized, "local service identity could not be verified");
+    }
+    Ok(file)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Management {
+    Status,
+    Configure { config: HostConfig },
+    Stop,
+    Invite { role: Role },
+    Select { id: String },
+    Revoke { id: String },
+}
+
+#[derive(Serialize, Deserialize)]
+struct ManagementReply {
+    value: Value,
+    error: Option<String>,
+}
+
+pub async fn manage(command: Management) -> Result<Option<Value>> {
+    let job = tokio::task::spawn_blocking(move || -> Result<Option<Value>> {
+        let mut connection = match client(ADMIN, WinLocalServiceSid) {
+            Ok(pipe) => pipe,
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.context("could not contact the boot service")),
+        };
+        write_message(&mut connection, &command)?;
+        let reply: ManagementReply = read_message(&mut connection)?;
+        if let Some(error) = reply.error {
+            anyhow::bail!("{error}");
+        }
+        Ok(Some(reply.value))
+    });
+    tokio::time::timeout(Duration::from_secs(6), job).await??
+}
+
+define_windows_service!(broker_main, broker_dispatch);
+define_windows_service!(transport_main, transport_dispatch);
+
+pub fn run_broker() -> Result<()> {
+    service_dispatcher::start(BROKER, broker_main)?;
+    Ok(())
+}
+
+pub fn run_transport() -> Result<()> {
+    service_dispatcher::start(TRANSPORT, transport_main)?;
+    Ok(())
+}
+
+pub fn install() -> Result<()> {
+    let binary = std::env::current_exe()?.canonicalize()?;
+    let root =
+        PathBuf::from(std::env::var_os("ProgramFiles").context("Program Files is unavailable")?)
+            .canonicalize()?;
+    ensure!(
+        binary.starts_with(root),
+        "install Rill in Program Files to enable the Windows services"
+    );
+    let owner = current_user()?;
+    let folder = system_data()?;
+    create_service_folder(&folder)?;
+    replace(&folder.join("owner.sid"), owner.as_bytes())?;
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )?;
+    let sync = ServiceAccess::QUERY_STATUS
+        | ServiceAccess::CHANGE_CONFIG
+        | ServiceAccess::START
+        | ServiceAccess::STOP;
+    let register = |name: &str, label: &str, argument: &str, network: bool| -> Result<Service> {
+        let info = ServiceInfo {
+            name: name.into(),
+            display_name: label.into(),
+            service_type: ServiceType::OWN_PROCESS,
+            start_type: ServiceStartType::AutoStart,
+            error_control: ServiceErrorControl::Normal,
+            executable_path: binary.clone(),
+            launch_arguments: vec![argument.into()],
+            dependencies: if network {
+                vec![ServiceDependency::Service(BROKER.into())]
+            } else {
+                vec![]
+            },
+            account_name: network.then(|| "NT AUTHORITY\\LocalService".into()),
+            account_password: None,
+        };
+        if let Some(existing) = open_service(&manager, name, sync)? {
+            stop_service(&existing)?;
+            existing.change_config(&info)?;
+            Ok(existing)
+        } else {
+            Ok(manager.create_service(&info, sync)?)
+        }
+    };
+    let broker = register(BROKER, "Rill Console", "--broker-service", false)?;
+    let transport = register(TRANSPORT, "Rill Transport", "--transport-service", true)?;
+    transport.set_config_service_sid_info(ServiceSidType::Unrestricted)?;
+    if broker.query_status()?.current_state == ServiceState::Stopped {
+        broker.start::<OsString>(&[])?;
+    }
+    transport.start::<OsString>(&[])?;
+    Ok(())
+}
+
+pub fn stop_installed(remove: bool) -> Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let access = ServiceAccess::QUERY_STATUS
+        | ServiceAccess::STOP
+        | if remove {
+            ServiceAccess::DELETE
+        } else {
+            ServiceAccess::empty()
+        };
+    for name in [TRANSPORT, BROKER] {
+        if let Some(service) = open_service(&manager, name, access)? {
+            stop_service(&service)?;
+            if remove {
+                service.delete()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn open_service(
+    manager: &ServiceManager,
+    name: &str,
+    access: ServiceAccess,
+) -> Result<Option<Service>> {
+    match manager.open_service(name, access) {
+        Ok(service) => Ok(Some(service)),
+        Err(windows_service::Error::Winapi(error)) if error.raw_os_error() == Some(1060) => {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn stop_service(service: &Service) -> Result<()> {
+    match service.query_status()?.current_state {
+        ServiceState::Stopped => return Ok(()),
+        ServiceState::StopPending => {}
+        _ => {
+            service.stop()?;
+        }
+    }
+    for _ in 0..60 {
+        if service.query_status()?.current_state == ServiceState::Stopped {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    anyhow::bail!("the Windows service did not stop")
+}
+
+fn create_service_folder(folder: &std::path::Path) -> Result<()> {
+    unsafe {
+        let mut acl: PSECURITY_DESCRIPTOR = null_mut();
+        let sddl =
+            format!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{TRANSPORT_SID})");
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(sddl).as_ptr(),
+            1,
+            &mut acl,
+            null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: acl,
+            bInheritHandle: 0,
+        };
+        let path = wide(folder.as_os_str());
+        let result = CreateDirectoryW(path.as_ptr(), &attributes);
+        let error = GetLastError();
+        LocalFree(acl);
+        ensure!(
+            result != 0 || error == 183,
+            "cannot prepare the service data directory"
+        );
+        let metadata = fs::symlink_metadata(folder)?;
+        ensure!(
+            metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "invalid service data directory"
+        );
+        let mut owner = null_mut();
+        let mut descriptor = null_mut();
+        let security = GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        );
+        let trusted = security == 0
+            && !owner.is_null()
+            && (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+                || IsWellKnownSid(owner, WinLocalSystemSid) != 0);
+        if !descriptor.is_null() {
+            LocalFree(descriptor);
+        }
+        ensure!(
+            trusted,
+            "service data directory must be owned by Windows administrators"
+        );
+    }
+    Ok(())
+}
+
+fn current_user() -> Result<String> {
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let token = OwnedHandle(token);
+        let owner = token_user(token.0)?;
+        let sid = (*(owner.as_ptr().cast::<TOKEN_USER>())).User.Sid;
+        let mut value = null_mut();
+        if ConvertSidToStringSidW(sid, &mut value) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut length = 0;
+        while *value.add(length) != 0 {
+            length += 1;
+        }
+        let result = String::from_utf16_lossy(std::slice::from_raw_parts(value, length));
+        LocalFree(value.cast());
+        Ok(result)
+    }
+}
+
+fn broker_dispatch(_: Vec<OsString>) {
+    let _ = dispatch(BROKER, broker);
+}
+
+fn transport_dispatch(_: Vec<OsString>) {
+    let _ = dispatch(TRANSPORT, transport);
+}
+
+fn dispatch(name: &str, run: impl FnOnce(Arc<AtomicBool>) -> Result<()>) -> Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let on_event = stop.clone();
+    let handle = service_control_handler::register(name, move |control| match control {
+        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+        ServiceControl::Stop | ServiceControl::Shutdown => {
+            on_event.store(true, Ordering::Release);
+            ServiceControlHandlerResult::NoError
+        }
+        _ => ServiceControlHandlerResult::NotImplemented,
+    })?;
+    let mut status = ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: ServiceState::Running,
+        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: 0,
+        wait_hint: Duration::ZERO,
+        process_id: None,
+    };
+    handle.set_service_status(status.clone())?;
+    let result = run(stop);
+    status.current_state = ServiceState::Stopped;
+    status.controls_accepted = ServiceControlAccept::empty();
+    status.exit_code = ServiceExitCode::Win32(if result.is_ok() { 0 } else { 1 });
+    handle.set_service_status(status)?;
+    result
+}
+
+fn transport(stop: Arc<AtomicBool>) -> Result<()> {
+    let directory = system_data()?;
+    let owner = fs::read_to_string(directory.join("owner.sid"))?
+        .trim()
+        .to_owned();
+    ensure!(
+        owner.starts_with("S-1-")
+            && owner
+                .bytes()
+                .skip(4)
+                .all(|c| c.is_ascii_digit() || c == b'-'),
+        "invalid Windows account identity"
+    );
+    let acl = format!("{}(A;;GA;;;BA)(A;;GRGW;;;{owner})", service_acl());
+    let (send, mut incoming) = async_mpsc::channel(16);
+    thread::spawn(move || {
+        loop {
+            let mut pipe = match server(ADMIN, &acl) {
+                Ok(pipe) => pipe,
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(350));
+                    continue;
+                }
+            };
+            let Ok(command) = read_message::<Management>(&mut pipe) else {
+                continue;
+            };
+            let (reply, receive) = oneshot::channel();
+            if send.blocking_send((command, reply)).is_err() {
+                break;
+            }
+            if let Ok(value) = receive.blocking_recv() {
+                let _ = write_message(&mut pipe, &value);
+            }
+        }
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let configuration = directory.join("hosting.json");
+        let mut saved = fs::read(&configuration).ok().and_then(|data| serde_json::from_slice::<HostConfig>(&data).ok());
+        let mut host: Option<Arc<Host>> = None;
+        let mut heartbeat = tokio::time::interval(Duration::from_millis(400));
+        let mut next_start = Instant::now();
+        while !stop.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = heartbeat.tick() => {
+                    if host.is_none() && Instant::now() >= next_start {
+                        if let Some(config) = saved.clone() {
+                            host = Host::start_backend(&directory, config, false, None, true).await.ok();
+                            next_start = Instant::now() + Duration::from_secs(3);
+                        }
+                    }
+                }
+                Some((command, reply)) = incoming.recv() => {
+                    let result: Result<Value> = async {
+                        match command {
+                            Management::Status => Ok(json!(host.as_ref().map(|host| host.status()))),
+                            Management::Configure { config } => {
+                                ensure!(host.is_none(), "stop sharing before editing its settings");
+                                let created = Host::start_backend(&directory, config.clone(), false, None, true).await?;
+                                if let Err(error) = replace(&configuration, &serde_json::to_vec(&config)?) {
+                                    created.stop();
+                                    return Err(error);
+                                }
+                                saved = Some(config);
+                                let status = created.status();
+                                host = Some(created);
+                                Ok(json!(status))
+                            }
+                            Management::Stop => {
+                                if configuration.exists() { fs::remove_file(&configuration)?; }
+                                saved = None;
+                                if let Some(host) = host.take() { host.stop(); }
+                                Ok(Value::Null)
+                            }
+                            other => {
+                                let host = host.as_ref().context("start sharing first")?;
+                                match other {
+                                    Management::Invite { role } => Ok(json!(host.invite(role)?)),
+                                    Management::Select { id } => { host.select(&id)?; Ok(Value::Null) }
+                                    Management::Revoke { id } => { host.revoke(&id)?; Ok(Value::Null) }
+                                    _ => unreachable!(),
+                                }
+                            }
+                        }
+                    }.await;
+                    let value = match result {
+                        Ok(value) => ManagementReply { value, error: None },
+                        Err(error) => ManagementReply { value: Value::Null, error: Some(format!("{error:#}")) },
+                    };
+                    let _ = reply.send(value);
+                }
+            }
+        }
+        if let Some(host) = host.take() { host.stop(); }
+    });
+    Ok(())
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn broker(stop: Arc<AtomicBool>) -> Result<()> {
+    let mut process: Option<(u32, OwnedHandle)> = None;
+    while !stop.load(Ordering::Acquire) {
+        let console = unsafe { WTSGetActiveConsoleSessionId() };
+        if process.as_ref().is_some_and(|(session, handle)| {
+            *session != console || unsafe { WaitForSingleObject(handle.0, 0) == WAIT_OBJECT_0 }
+        }) {
+            if let Some((_, old)) = process.take() {
+                unsafe {
+                    TerminateProcess(old.0, 0);
+                }
+            }
+        }
+        if console != u32::MAX && process.is_none() {
+            if let Ok(handle) = launch_console(console) {
+                process = Some((console, handle));
+            }
+        }
+        thread::sleep(Duration::from_millis(800));
+    }
+    if let Some((_, process)) = process {
+        unsafe {
+            TerminateProcess(process.0, 0);
+        }
+    }
+    Ok(())
+}
+
+fn launch_console(session: u32) -> Result<OwnedHandle> {
+    let executable = std::env::current_exe()?;
+    let path = wide(executable.as_os_str());
+    let mut arguments = wide(format!("\"{}\" --console-helper", executable.display()));
+    let mut desktop = wide(r"WinSta0\Default");
+    unsafe {
+        let mut handle = null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
+            &mut handle,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let owner = OwnedHandle(handle);
+        if !token_is_system(owner.0)? {
+            anyhow::bail!("console broker requires the installed system service");
+        }
+        let mut privilege = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            ..Default::default()
+        };
+        if LookupPrivilegeValueW(
+            null(),
+            wide("SeTcbPrivilege").as_ptr(),
+            &mut privilege.Privileges[0].Luid,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if AdjustTokenPrivileges(owner.0, 0, &privilege, 0, null_mut(), null_mut()) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut primary = null_mut();
+        let rights = TOKEN_ADJUST_SESSIONID | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_DUPLICATE;
+        if DuplicateTokenEx(
+            owner.0,
+            rights,
+            null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let primary = OwnedHandle(primary);
+        if SetTokenInformation(
+            primary.0,
+            TokenSessionId,
+            &session as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: desktop.as_mut_ptr(),
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        if CreateProcessAsUserW(
+            primary.0,
+            path.as_ptr(),
+            arguments.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NO_WINDOW,
+            null(),
+            null(),
+            &mut startup,
+            &mut process,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        CloseHandle(process.hThread);
+        Ok(OwnedHandle(process.hProcess))
+    }
+}
+
+fn token_user(token: HANDLE) -> Result<Vec<usize>> {
+    unsafe {
+        let mut size = 0;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut size);
+        ensure!(size > 0 && size <= 4096, "invalid Windows token");
+        let mut aligned = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            aligned.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(aligned)
+    }
+}
+
+fn token_is_system(token: HANDLE) -> Result<bool> {
+    let aligned = token_user(token)?;
+    unsafe {
+        let user = aligned.as_ptr().cast::<TOKEN_USER>();
+        Ok(IsWellKnownSid((*user).User.Sid, WinLocalSystemSid) != 0)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct CaptureRequest {
+    on: bool,
+    display: u64,
+    #[serde(default)]
+    known_image: Option<(Geometry, u64)>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DisplayReply {
+    displays: Vec<Display>,
+    image: Option<ImageInfo>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ImageInfo {
+    #[serde(default)]
+    reused: bool,
+    #[serde(default)]
+    damage: Option<crate::screen::Damage>,
+    display: Geometry,
+    cursor: Option<(f32, f32)>,
+    activity: Option<(f32, f32)>,
+    #[serde(default)]
+    focused_window: Option<crate::screen::Region>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum InputDelivery {
+    Release,
+    Apply { event: Input, display: Geometry },
+}
+
+pub fn run_console_helper() -> Result<()> {
+    unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let token = OwnedHandle(token);
+        let mut session = u32::MAX;
+        ProcessIdToSessionId(GetCurrentProcessId(), &mut session);
+        ensure!(
+            token_is_system(token.0)? && session != 0 && session == WTSGetActiveConsoleSessionId(),
+            "the console helper requires the installed system broker"
+        );
+    }
+    let screen = Arc::new(Screen::start(false));
+    let input_screen = screen.clone();
+    thread::spawn(move || serve_input(input_screen));
+    let acl = service_acl();
+    loop {
+        let mut pipe = match server(FRAMES, &acl) {
+            Ok(pipe) => pipe,
+            Err(_) => {
+                thread::sleep(Duration::from_millis(350));
+                continue;
+            }
+        };
+        let _ = serve_frames(&mut pipe, &screen);
+        screen.viewers.store(0, Ordering::Relaxed);
+    }
+}
+
+fn serve_frames(pipe: &mut File, screen: &Screen) -> Result<()> {
+    loop {
+        let next: CaptureRequest = read_message(pipe)?;
+        screen.selected.store(next.display, Ordering::Release);
+        screen
+            .viewers
+            .store(usize::from(next.on), Ordering::Relaxed);
+        let frame = screen
+            .frames
+            .borrow()
+            .clone()
+            .filter(|frame| next.on && frame.captured.elapsed().as_millis() < 500);
+        let reused = frame.as_ref().is_some_and(|f| {
+            f.damage
+                .as_ref()
+                .is_some_and(|d| next.known_image == Some((f.geometry, d.serial)))
+        });
+        write_message(
+            pipe,
+            &DisplayReply {
+                displays: screen.displays.borrow().clone(),
+                image: frame.as_ref().map(|frame| ImageInfo {
+                    reused,
+                    damage: frame.damage.clone(),
+                    display: frame.geometry,
+                    cursor: frame.cursor,
+                    activity: frame.activity,
+                    focused_window: frame.focused_window,
+                }),
+            },
+        )?;
+        if let Some(frame) = frame.filter(|_| !reused) {
+            pipe.write_all(frame.pixels.as_raw())?;
+        }
+    }
+}
+
+fn serve_input(screen: Arc<Screen>) {
+    let acl = service_acl();
+    loop {
+        let mut pipe = match server(INPUT, &acl) {
+            Ok(pipe) => pipe,
+            Err(_) => {
+                thread::sleep(Duration::from_millis(350));
+                continue;
+            }
+        };
+        let mut held = HeldInput::default();
+        while let Ok(message) = read_message::<InputDelivery>(&mut pipe) {
+            on_active_desktop(|| match message {
+                InputDelivery::Release => held.release(),
+                InputDelivery::Apply { event, display } => {
+                    if screen.frames.borrow().as_ref().is_some_and(|frame| {
+                        frame.geometry == display
+                            && frame.captured.elapsed() < Duration::from_secs(1)
+                    }) {
+                        held.apply(event, display, false);
+                    }
+                }
+            });
+        }
+        on_active_desktop(|| held.release());
+    }
+}
+
+fn on_active_desktop(apply: impl FnOnce()) {
+    unsafe {
+        let current = GetThreadDesktop(GetCurrentThreadId());
+        let input = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
+        if input.is_null() {
+            return;
+        }
+        if SetThreadDesktop(input) != 0 {
+            apply();
+            SetThreadDesktop(current);
+        }
+        CloseDesktop(input);
+    }
+}
+
+pub(crate) fn receive_frames(
+    frames: watch::Sender<Option<Arc<Frame>>>,
+    displays: watch::Sender<Vec<Display>>,
+    stop: Arc<AtomicBool>,
+    viewers: Arc<AtomicUsize>,
+    selected: Arc<AtomicU64>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        if let Ok(mut pipe) = client(FRAMES, WinLocalSystemSid) {
+            let read = || -> Result<()> {
+                let mut previous: Option<Arc<Frame>> = None;
+                while !stop.load(Ordering::Acquire) {
+                    let active = viewers.load(Ordering::Relaxed) > 0;
+                    write_message(
+                        &mut pipe,
+                        &CaptureRequest {
+                            known_image: previous
+                                .as_ref()
+                                .and_then(|f| f.damage.as_ref().map(|d| (f.geometry, d.serial))),
+                            on: active,
+                            display: selected.load(Ordering::Acquire),
+                        },
+                    )?;
+                    let data: DisplayReply = read_message(&mut pipe)?;
+                    displays.send_replace(data.displays);
+                    if let Some(info) = data.image {
+                        let (width, height) = (info.display.width, info.display.height);
+                        ensure!(
+                            width > 0 && height > 0 && width <= 8192 && height <= 8192,
+                            "invalid capture size"
+                        );
+                        let pixels = if info.reused {
+                            let last = previous
+                                .as_ref()
+                                .filter(|f| {
+                                    f.geometry == info.display
+                                        && info
+                                            .damage
+                                            .as_ref()
+                                            .zip(f.damage.as_ref())
+                                            .is_some_and(|(a, b)| a.serial == b.serial)
+                                })
+                                .context("missing capture reference")?;
+                            last.pixels.clone()
+                        } else {
+                            let mut data = vec![0; width as usize * height as usize * 3];
+                            pipe.read_exact(&mut data)?;
+                            Arc::new(
+                                image::ImageBuffer::from_raw(width, height, data)
+                                    .context("invalid capture")?,
+                            )
+                        };
+                        previous = Some(Arc::new(Frame {
+                            geometry: info.display,
+                            pixels,
+                            damage: info.damage,
+                            captured: Instant::now(),
+                            cursor: info.cursor,
+                            activity: info.activity,
+                            focused_window: info.focused_window,
+                        }));
+                        frames.send_replace(previous.clone());
+                    } else {
+                        previous = None;
+                        frames.send_replace(None);
+                    }
+                    thread::sleep(Duration::from_millis(if active { 25 } else { 220 }));
+                }
+                Ok(())
+            };
+            let mut read = read;
+            let _ = read();
+        }
+        frames.send_replace(None);
+        thread::sleep(Duration::from_millis(260));
+    }
+}
+
+pub(crate) struct InputProxy {
+    send: mpsc::SyncSender<(u64, InputDelivery)>,
+    generation: Arc<AtomicU64>,
+}
+
+impl InputProxy {
+    pub fn start() -> Self {
+        let (send, receive) = mpsc::sync_channel(48);
+        let generation = Arc::new(AtomicU64::new(0));
+        let worker = generation.clone();
+        thread::spawn(move || {
+            let mut connection = None;
+            let mut sent = 0;
+            loop {
+                let next = match receive.recv_timeout(Duration::from_millis(80)) {
+                    Ok(value) => Some(value),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                let current = worker.load(Ordering::Acquire);
+                if current != sent {
+                    if let Some(pipe) = connection.as_mut() {
+                        if write_message(pipe, &InputDelivery::Release).is_err() {
+                            connection = None;
+                        }
+                    }
+                    sent = current;
+                }
+                if let Some((revision, action)) = next.filter(|(revision, _)| *revision == current)
+                {
+                    let _ = revision;
+                    if connection.is_none() {
+                        connection = client(INPUT, WinLocalSystemSid).ok();
+                    }
+                    if let Some(pipe) = connection.as_mut() {
+                        if write_message(pipe, &action).is_err() {
+                            connection = None;
+                        }
+                    }
+                }
+            }
+        });
+        Self { send, generation }
+    }
+
+    pub fn reset(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn send(&self, event: Input, display: Geometry) {
+        let revision = self.generation.load(Ordering::Acquire);
+        if self
+            .send
+            .try_send((revision, InputDelivery::Apply { event, display }))
+            .is_err()
+        {
+            self.reset();
+        }
+    }
+}
