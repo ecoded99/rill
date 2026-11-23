@@ -1390,6 +1390,20 @@ fn to_video(
         width = width.max(min_width);
         height = height.max(min_height);
     }
+    let covers_screen = regions.iter().flatten().any(|region| {
+        region.left == 0.0 && region.top == 0.0 && region.right == 1.0 && region.bottom == 1.0
+    });
+    let soften_background = width >= 80 && height >= 80 && regions.iter().any(Option::is_some) && !covers_screen;
+    if !soften_background {
+        let mut source = rgb_to_i420(&frame.pixels, rgba);
+        let buffer = if frame.pixels.dimensions() == (width, height) {
+            source
+        } else {
+            source.scale(width as i32, height as i32)
+        };
+        return VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+    }
+
     let zoomed_view = rendered.is_some() && detail.is_some_and(|r| r.zoomed);
     let rgb = if frame.pixels.dimensions() == (width, height) {
         Cow::Borrowed(frame.pixels.as_ref())
@@ -1401,36 +1415,26 @@ fn to_video(
             FilterType::Triangle,
         ))
     };
-    let covers_screen = regions.iter().flatten().any(|region| {
-        region.left == 0.0 && region.top == 0.0 && region.right == 1.0 && region.bottom == 1.0
-    });
-    let rgb =
-        if width >= 80 && height >= 80 && regions.iter().any(Option::is_some) && !covers_screen {
-            let (w, h) = if zoomed_view {
-                patches::fit(width, height, 96)
-            } else {
-                (width / 2, height / 2)
-            };
-            let reduced = resize(rgb.as_ref(), w, h, FilterType::Triangle);
-            let mut background = resize(&reduced, width, height, FilterType::Triangle);
-            for region in regions.iter().flatten() {
-                let left = (region.left * width as f32) as u32;
-                let top = (region.top * height as f32) as u32;
-                let right = (region.right * width as f32).ceil() as u32;
-                let bottom = (region.bottom * height as f32).ceil() as u32;
-                let foreground =
-                    crop_imm(rgb.as_ref(), left, top, right - left, bottom - top).to_image();
-                overlay(
-                    &mut background,
-                    &foreground,
-                    i64::from(left),
-                    i64::from(top),
-                );
-            }
-            Cow::Owned(background)
-        } else {
-            rgb
-        };
+    let (w, h) = if zoomed_view {
+        patches::fit(width, height, 96)
+    } else {
+        (width / 2, height / 2)
+    };
+    let reduced = resize(rgb.as_ref(), w, h, FilterType::Triangle);
+    let mut background = resize(&reduced, width, height, FilterType::Triangle);
+    for region in regions.iter().flatten() {
+        let left = (region.left * width as f32) as u32;
+        let top = (region.top * height as f32) as u32;
+        let right = (region.right * width as f32).ceil() as u32;
+        let bottom = (region.bottom * height as f32).ceil() as u32;
+        let foreground = crop_imm(rgb.as_ref(), left, top, right - left, bottom - top).to_image();
+        overlay(&mut background, &foreground, i64::from(left), i64::from(top));
+    }
+    VideoFrame::new(VideoRotation::VideoRotation0, rgb_to_i420(&background, rgba))
+}
+
+fn rgb_to_i420(rgb: &image::RgbImage, rgba: &mut Vec<u8>) -> I420Buffer {
+    let (width, height) = rgb.dimensions();
     rgba.clear();
     rgba.reserve(width as usize * height as usize * 4);
     rgba.extend(
@@ -1452,5 +1456,5 @@ fn to_video(
         width as i32,
         height as i32,
     );
-    VideoFrame::new(VideoRotation::VideoRotation0, i420)
+    i420
 }
