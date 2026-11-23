@@ -39,7 +39,7 @@ const context = canvas.getContext("2d")!;
 let activeHost: HostStatus | null = null;
 let activeRemote: Remote | null = null;
 const invitationLifetime = 5 * 60_000;
-let invitation = { code: "", expires: 0, request: 0, pending: false, trigger: null as HTMLButtonElement | null };
+let invitation = { code: "", expires: 0, expiresWall: 0, request: 0, pending: false, trigger: null as HTMLButtonElement | null };
 let sharingAction: "start" | "stop" | null = null;
 let session: RemoteSession | null = null;
 let status: Status | null = null;
@@ -577,7 +577,7 @@ display.onchange = async () => {
 
 function withdrawInvite(message = ""): void {
   const { request, trigger } = invitation;
-  invitation = { code: "", expires: 0, request: request + 1, pending: false, trigger: null };
+  invitation = { code: "", expires: 0, expiresWall: 0, request: request + 1, pending: false, trigger: null };
   const copyFocused = byId("invitation").contains(document.activeElement);
   show("invitation", false);
   const code = byId<HTMLTextAreaElement>("invite-code");
@@ -593,7 +593,7 @@ function withdrawInvite(message = ""): void {
 }
 
 function expireInvite(): boolean {
-  if (!invitation.code || Date.now() < invitation.expires) return false;
+  if (!invitation.code || (performance.now() < invitation.expires && Date.now() < invitation.expiresWall)) return false;
   withdrawInvite("Pairing code expired. Generate a new code.");
   return true;
 }
@@ -602,7 +602,8 @@ async function createInvite(role: Role, trigger: HTMLButtonElement): Promise<voi
   if (!activeHost || sharingAction || invitation.pending) return;
   withdrawInvite("Generating pairing code…");
   const request = invitation.request;
-  const expires = Date.now() + invitationLifetime;
+  const expires = performance.now() + invitationLifetime;
+  const expiresWall = Date.now() + invitationLifetime;
   invitation.pending = true;
   invitation.trigger = trigger;
   updateHostActions();
@@ -614,7 +615,7 @@ async function createInvite(role: Role, trigger: HTMLButtonElement): Promise<voi
     const rendered = document.createElement("canvas");
     await QRCode.toCanvas(rendered, code, { scale: 5, margin: 4, errorCorrectionLevel: "M" });
     if (request !== invitation.request) return;
-    if (Date.now() >= expires) {
+    if (performance.now() >= expires || Date.now() >= expiresWall) {
       withdrawInvite("Pairing code expired. Generate a new code.");
       return;
     }
@@ -626,7 +627,7 @@ async function createInvite(role: Role, trigger: HTMLButtonElement): Promise<voi
     context.drawImage(rendered, 0, 0);
     const permission = role === "view" ? "View only" : "Full control";
     qr.setAttribute("aria-label", permission + " pairing QR code");
-    invitation = { code, expires, request, pending: false, trigger };
+    invitation = { code, expires, expiresWall, request, pending: false, trigger };
     const localOnly = details.routes.every(route => new URL(route.base).hostname === "127.0.0.1");
     text("copy-status", permission + (localOnly
       ? " · This code is local to this PC. To pair another device, set up Tailscale or a relay and restart sharing."

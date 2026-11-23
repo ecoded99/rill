@@ -340,7 +340,16 @@ mod tests {
         use p256::ecdsa::signature::Verifier;
         host.key.verifying_key().verify(signed_message.as_bytes(), &signature)?;
         assert_eq!(approved.role, Role::Control);
-        assert!(host.pair(&call).is_err());
+        call.public_key = public_key(&new_key());
+        call.action = "challenge".into();
+        call.nonce = token();
+        let challenge: serde_json::Value = decode(&host.challenge(&call)?.data)?;
+        call.nonce = challenge["challenge"].as_str().unwrap().into();
+        call.action = "pair".into();
+        let mut mac = Hmac::<Sha256>::new_from_slice(&secret)?;
+        mac.update(&call.signing_bytes(&host.id));
+        call.proof = b64(mac.finalize().into_bytes());
+        assert_eq!(host.pair(&call).unwrap_err().to_string(), "pairing code expired or used");
         host.revoke(&approved.id)?;
 
         call.public_key = public_key(&key);
