@@ -1,6 +1,6 @@
 # Rill
 
-Rill shares a Windows desktop with paired Windows controllers and Android viewers. It starts with WebRTC video and switches to independent WebP updates when the connection slows. Windows controllers can move the pointer and type. Android viewers can pan and zoom. The host prioritizes the pointer, recent input, or a pinned area.
+Rill shares a Windows desktop with paired Windows and Android devices. It uses WebRTC video on capable links and can stream independent WebP updates when the connection slows. Devices paired with a full-control invitation can move the pointer and type. Viewing grants allow pan and zoom. The host prioritizes the pointer, recent input, or a pinned area.
 
 Viewers that support independent updates also use WebP for small changes on fast links. Wide motion uses video, with an encoder ceiling of 1.6 Mbps for a viewing grant. On Android, **kbps in** measures received transport payload. [WebRTC statistics](https://www.w3.org/TR/webrtc-stats/)
 
@@ -15,10 +15,12 @@ On supported Windows displays, Desktop Duplication supplies move and dirty recta
 ## Connect your devices
 
 1. Install Rill on the Windows host. In **Share this PC**, check the detected Tailscale IP and start sharing. Choose the monitor to share.
-2. Choose **Windows controller** or **Android viewer** to create a five-minute pairing invitation. Paste it into the other Windows app or scan the QR code in the Android viewer.
+2. Choose **Full control** or **Android viewer** to create a five-minute pairing invitation. Paste the code into Rill or scan its QR code in the Android app.
 3. Choose the paired PC to connect again. **Revoke** ends that device's access. **Stop sharing** ends all sessions and turns off sharing at the next boot.
 
 On Android, tap a paired PC to open its desktop. A single bar sits below the desktop in portrait and above it in landscape. Tap the desktop to hide or bring back the bar. **Fit** shows the whole desktop. **Fill** covers the available space and lets you pan to the rest. Pinch to zoom, drag to pan, or double-tap a spot to zoom in and double-tap again to return to Fit. The **⋯** menu contains connection details, **Disconnect**, and any zoom or sizing controls that do not fit in a narrow window.
+
+With a full-control grant, choose **Use as touchpad** in **⋯**. Slide one finger to move the pointer, tap to click, or tap with two fingers to right-click. Slide two fingers to scroll. Hold briefly before moving one finger to drag, or use **Hold left button** and **Drop**. Press Android Back to reopen hidden controls in touchpad mode. **Remote keyboard** sends composed text and common navigation keys. A hardware keyboard can send keys while touchpad mode is active.
 
 The machine-wide Windows installer registers a console broker and a separate network service. Once you start sharing through the service, Rill saves the host configuration for the next boot. Windows handles sign-in and unlock on the physical console. The host needs to be powered on, Windows needs a working network, and the Tailscale path needs [Run unattended](https://tailscale.com/docs/how-to/run-unattended). Use a test PC for the first reboot and unlock trial.
 
@@ -67,7 +69,7 @@ Run the same script with `freshness` to verify that the last image stays marked 
 | Clean link restored at 1 Mbps | Video resumed in 28–29 seconds. |
 | Viewing grant and pairing reuse | The host ignored input from the viewing grant and rejected reuse of its invitation. |
 | Windows preview app | The built app paired through its native bridge, rendered screen updates, and zoomed. |
-| Android 16 emulator | View-only playback and fullscreen passed. The live view was confirmed four seconds after changing the default network from Wi-Fi to cellular. The app refused a Windows controller invitation. |
+| Android 16 emulator on the original view-only build | View-only playback and fullscreen passed. The live view was confirmed four seconds after changing the default network from Wi-Fi to cellular. |
 | Linux relay | The container passed signaling and TURN credential issuance checks. |
 
 Physical Windows sign-in after reboot, physical Android Wi-Fi/cellular handoff, and failover between real Tailscale and Kamatera endpoints require field tests.
