@@ -755,6 +755,8 @@ fn video_encoder_input_fits_both_rendered_axes_and_the_link_profile() {
     assert_eq!((limit, rate), (1920, 4_000_000));
     let video = to_video(&frame, limit, &[], None, desktop, &mut rgba);
     assert_eq!((video.buffer.width(), video.buffer.height()), (1770, 994));
+    let tall_window = to_video(&frame, limit, &[], None, Some([688, 1600]), &mut rgba);
+    assert_eq!((tall_window.buffer.width(), tall_window.buffer.height()), (1080, 606));
     assert_eq!(video_settings(Profile::Full, Role::View, None), (1080, 30, 1_600_000));
     assert_eq!(video_settings(Profile::Balanced, Role::View, desktop), Profile::Balanced.settings(Role::View));
 }
@@ -1341,13 +1343,17 @@ fn to_video(
     desktop_viewport: Option<[u32; 2]>,
     rgba: &mut Vec<u8>,
 ) -> VideoFrame<I420Buffer> {
-    let rendered = detail.and_then(DetailRequest::rendered).or(desktop_viewport);
-    let (width, height) = patches::fit_viewer(
-        frame.geometry.width,
-        frame.geometry.height,
-        maximum,
-        rendered,
-    );
+    let detail_size = detail.and_then(DetailRequest::rendered);
+    let rendered = detail_size.or(desktop_viewport);
+    let fit = |limit, size| patches::fit_viewer(frame.geometry.width, frame.geometry.height, limit, size);
+    let (mut width, mut height) = fit(maximum, rendered);
+    if detail_size.is_none() && desktop_viewport.is_some() {
+        // A tall or narrow viewport can have a large edge but little room for the source aspect.
+        let (baseline, _, _) = Profile::Full.settings(Role::View);
+        let (min_width, min_height) = fit(maximum.min(baseline), None);
+        width = width.max(min_width);
+        height = height.max(min_height);
+    }
     let zoomed_view = rendered.is_some() && detail.is_some_and(|r| r.zoomed);
     let rgb = if frame.pixels.dimensions() == (width, height) {
         Cow::Borrowed(frame.pixels.as_ref())
