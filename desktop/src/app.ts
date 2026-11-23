@@ -403,9 +403,17 @@ function point(event: MouseEvent) {
     y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)),
   };
 }
+const pointerButtonMasks = [1, 4, 2];
 let lastMove = 0;
 surface.onpointermove = event => {
-  if (pinRequested || !waiting.hidden || performance.now() - lastMove < 40) return;
+  if (pinRequested || !waiting.hidden) return;
+  // Changes to overlapping buttons arrive as pointermove events.
+  const mask = pointerButtonMasks[event.button];
+  if (mask) {
+    session?.input({ event: "button", ...point(event), button: event.button, down: (event.buttons & mask) !== 0 });
+    return;
+  }
+  if (performance.now() - lastMove < 40) return;
   lastMove = performance.now();
   session?.input({ event: "move", ...point(event) }, true);
 };
@@ -434,6 +442,7 @@ surface.onpointercancel = () => session?.input({ event: "release" });
 surface.oncontextmenu = event => event.preventDefault();
 surface.addEventListener("wheel", event => {
   event.preventDefault();
+  if (event.deltaY === 0) return;
   if (event.ctrlKey) {
     focus = point(event);
     button(event.deltaY < 0 ? "zoom-in" : "zoom-out").click();
@@ -444,6 +453,9 @@ const keys: Record<string, number> = {
   Backspace: 8, Tab: 9, Enter: 13, NumpadEnter: 13, Escape: 27, Space: 32,
   PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
   Insert: 45, Delete: 46, MetaLeft: 91, MetaRight: 92,
+  Numpad0: 96, Numpad1: 97, Numpad2: 98, Numpad3: 99, Numpad4: 100, Numpad5: 101,
+  Numpad6: 102, Numpad7: 103, Numpad8: 104, Numpad9: 105,
+  NumpadMultiply: 106, NumpadAdd: 107, NumpadSubtract: 109, NumpadDecimal: 110, NumpadDivide: 111, NumLock: 144,
   ShiftLeft: 160, ShiftRight: 161, ControlLeft: 162, ControlRight: 163, AltLeft: 164, AltRight: 165,
   Semicolon: 186, Equal: 187, Comma: 188, Minus: 189, Period: 190, Slash: 191,
   Backquote: 192, BracketLeft: 219, Backslash: 220, BracketRight: 221, Quote: 222, CapsLock: 20,
