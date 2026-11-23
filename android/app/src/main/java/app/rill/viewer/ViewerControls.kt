@@ -37,8 +37,10 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
         WindowInsetsSides.Horizontal + if (top) WindowInsetsSides.Top else WindowInsetsSides.Bottom))) {
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val wide = maxWidth >= (500 * fontScale).dp
-        val inlineModes = maxWidth >= (230 + 85 * fontScale).dp
-        val inlineZoom = maxWidth >= 192.dp
+        val keyboardAvailable = model.host?.canControl == true && model.picture?.textInput == true
+        val keyboardWidth = if (keyboardAvailable) 48 else 0
+        val inlineModes = maxWidth >= (230 + keyboardWidth + 85 * fontScale).dp
+        val inlineZoom = maxWidth >= (192 + keyboardWidth).dp
         Row(Modifier.fillMaxSize(),
             horizontalArrangement = if (wide) Arrangement.Start else Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically) {
@@ -51,6 +53,10 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
             if (inlineModes) {
                 ModeButton("Fit", !atFill && zoom == 1f, fit)
                 ModeButton("Fill", atFill, fill)
+            }
+            if (keyboardAvailable) {
+                val active = model.remoteInput.keyboardOpen
+                ToolButton(R.drawable.rill_keyboard, if (active) "Hide keyboard" else "Show keyboard", keyboard)
             }
             Box {
                 ToolButton(R.drawable.rill_more, "Session options", { menu = true })
@@ -92,7 +98,6 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
                             DropdownMenuItem(text = { Text("Right click") },
                                 onClick = { menu = false; input.click(2) })
                         }
-                        DropdownMenuItem(text = { Text("Remote keyboard") }, onClick = { menu = false; keyboard() })
                         HorizontalDivider()
                     }
                     model.displayCatalog?.takeIf { it.choices.isNotEmpty() }?.let { catalog ->

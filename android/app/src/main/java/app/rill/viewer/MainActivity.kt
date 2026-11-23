@@ -64,6 +64,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.webrtc.EglBase
@@ -106,7 +108,11 @@ class MainActivity : ComponentActivity() {
                 outline = Color(0xff627873),
             )) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    if (viewer.host != null) Viewer(viewer) else Devices(viewer)
+                    if (viewer.host != null) Viewer(viewer) else Box(Modifier.fillMaxSize()) {
+                        Devices(viewer)
+                        RemoteTextRecovery(viewer.remoteInput.keyboard,
+                            Modifier.align(Alignment.BottomCenter).safeDrawingPadding())
+                    }
                 }
             }
         }
@@ -195,7 +201,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
 
     fun disconnect() {
         if (remoteInput.touchpad) remoteInput.changeTouchpad(false) else remoteInput.release()
-        remoteInput.clearDraft()
+        remoteInput.changeKeyboard(false)
         session?.close()
         session = null
         host = null
@@ -240,7 +246,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         warning = if (route == null) "Reconnecting · showing the last image" else "Waiting for a fresh image…"
     }
     override fun track(track: VideoTrack?) { this.track = track }
-    override fun textResult(serial: Int, applied: Boolean) = remoteInput.textResult(serial, applied)
+    override fun textResult(serial: Int, applied: Boolean) = remoteInput.keyboard.textResult(serial, applied)
     override fun picture(picture: Picture) {
         val previous = this.picture
         if (previous != null && previous.inputRevision != picture.inputRevision) remoteInput.release()
@@ -302,11 +308,18 @@ private val centerSaver = listSaver<Offset, Float>(
 @Composable
 private fun Viewer(model: ViewerModel) {
     var toolsOpen by rememberSaveable { mutableStateOf(true) }
-    var keyboardOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(model.remoteInput.pendingText) {
-        val serial = model.remoteInput.pendingText ?: return@LaunchedEffect
+    val input = model.remoteInput
+    val ime = WindowInsets.ime
+    val imeDensity = LocalDensity.current
+    LaunchedEffect(input.keyboardOpen, ime, imeDensity) {
+        if (!input.keyboardOpen) return@LaunchedEffect
+        snapshotFlow { ime.getBottom(imeDensity) }.dropWhile { it == 0 }.first { it == 0 }
+        input.changeKeyboard(false)
+    }
+    LaunchedEffect(input.keyboard.pendingText) {
+        val serial = input.keyboard.pendingText ?: return@LaunchedEffect
         delay(6_000)
-        model.remoteInput.textResult(serial, false)
+        input.keyboard.textResult(serial, false)
     }
     val context = LocalContext.current
     DisposableEffect(context) {
@@ -328,26 +341,26 @@ private fun Viewer(model: ViewerModel) {
         }
     }
     BackHandler {
-        if (model.remoteInput.touchpad && !toolsOpen) toolsOpen = true
+        if (input.keyboardOpen) input.changeKeyboard(false)
+        else if (model.remoteInput.touchpad && !toolsOpen) toolsOpen = true
         else if (toolsOpen) toolsOpen = false else model.disconnect()
-    }
-    if (keyboardOpen && model.host?.canControl == true) {
-        RemoteKeyboard(model.remoteInput, model.picture?.textInput == true) { keyboardOpen = false }
     }
     var requestedZoom by rememberSaveable { mutableFloatStateOf(1f) }
     var fillMode by rememberSaveable { mutableStateOf(false) }
     var center by rememberSaveable(stateSaver = centerSaver) { mutableStateOf(Offset(.5f, .5f)) }
     val picture = model.picture
-    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds().background(Color(0xff272b2d)),
+    BoxWithConstraints(Modifier.fillMaxSize().imePadding().clipToBounds().background(Color(0xff272b2d)),
         contentAlignment = Alignment.Center) {
         val aspect = picture?.let { it.sourceWidth.coerceAtLeast(1).toFloat() / it.sourceHeight.coerceAtLeast(1) } ?: (16f / 9)
         val density = LocalDensity.current
         val topBar = constraints.maxWidth > constraints.maxHeight
         val cutout = WindowInsets.displayCutout.asPaddingValues()
-        val dockHeight = if (!toolsOpen) 0.dp else with(density) { maxOf(48.dp, 28.sp.toDp() + 12.dp) } +
+        val dockHeight = if (!toolsOpen && !input.keyboardOpen) 0.dp else with(density) { maxOf(48.dp, 28.sp.toDp() + 12.dp) } +
             (if (topBar) cutout.calculateTopPadding() else cutout.calculateBottomPadding())
+        val navigationHeight = if (input.keyboardOpen) 40.dp else 0.dp
+        val controlsHeight = dockHeight + navigationHeight
         val canvas = IntSize(constraints.maxWidth,
-            (constraints.maxHeight - with(density) { dockHeight.roundToPx() }).coerceAtLeast(1))
+            (constraints.maxHeight - with(density) { controlsHeight.roundToPx() }).coerceAtLeast(1))
         val camera = remember(canvas, aspect) { ViewerCamera(canvas, aspect) }
         val zoom by remember(camera) { derivedStateOf { camera.scale(requestedZoom, fillMode) } }
         val viewport = remember(camera) { derivedStateOf { camera.viewport(center, zoom, fillMode) } }
@@ -371,8 +384,8 @@ private fun Viewer(model: ViewerModel) {
         LaunchedEffect(model, viewport, picture?.display, picture?.inputRevision) {
             snapshotFlow { viewport.value }.collect { model.focus(it) }
         }
-        Box(Modifier.fillMaxSize().padding(top = if (topBar) dockHeight else 0.dp,
-            bottom = if (topBar) 0.dp else dockHeight).clipToBounds().semantics {
+        Box(Modifier.fillMaxSize().padding(top = if (topBar) controlsHeight else 0.dp,
+            bottom = if (topBar) 0.dp else controlsHeight).clipToBounds().semantics {
                 contentDescription = "Desktop viewer"
                 onClick(label = if (toolsOpen) "Hide viewer controls" else "Show viewer controls") {
                     toolsOpen = !toolsOpen
@@ -478,14 +491,23 @@ private fun Viewer(model: ViewerModel) {
                     .semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall)
             }
         }
-        if (toolsOpen) ViewerControls(model, topBar, { toolsOpen = false },
+        if (input.keyboardOpen && model.host?.canControl == true) {
+            RemoteIme(input, Modifier.align(Alignment.Center).size(1.dp))
+            RemoteNavigation(input, Modifier.align(if (topBar) Alignment.TopCenter else Alignment.BottomCenter)
+                .padding(top = if (topBar) dockHeight else 0.dp, bottom = if (topBar) 0.dp else dockHeight)
+                .fillMaxWidth().height(navigationHeight))
+        }
+        RemoteTextRecovery(input.keyboard,
+            Modifier.align(Alignment.TopCenter).padding(top = if (topBar) controlsHeight else 0.dp))
+        if (toolsOpen || input.keyboardOpen) ViewerControls(model, topBar, { toolsOpen = false; input.changeKeyboard(false) },
             Modifier.align(if (topBar) Alignment.TopCenter else Alignment.BottomCenter).fillMaxWidth().height(dockHeight),
             zoom, fillMode, camera.canEnlarge(zoom),
             zoomBy = {
                 transform(Offset(camera.window.width / 2f, camera.window.height / 2f), Offset.Zero, it)
                 if (!camera.canEnlarge(zoom)) model.focus(viewport.value, settled = true)
             },
-            fit = { reset(false) }, fill = { reset(true) }, keyboard = { keyboardOpen = true })
+            fit = { reset(false) }, fill = { reset(true) },
+            keyboard = { input.changeKeyboard(!input.keyboardOpen) })
     }
 }
 
