@@ -20,6 +20,7 @@ export type SessionEvents = {
   warning(message: string): void;
   diagnostic(rtt: number, loss: number): void;
   age(): number;
+  videoViewport(): [number, number] | null;
 };
 
 type Offer = { session: string; sdp: string; ice_servers: RTCIceServer[] };
@@ -39,6 +40,7 @@ export class RemoteSession {
   private inputSerial = 0;
   private revision = 0;
   private displayCatalog: DisplayCatalog | null = null;
+  private sentVideoViewport: [number, number] | null = null;
 
   constructor(private host: Remote, private events: SessionEvents) {
     this.paths = host.routes.map(route => new Path(host, route, this));
@@ -90,6 +92,7 @@ export class RemoteSession {
       } else if (path === this.active && value.type === "status") {
         this.revision = value.revision;
         this.events.status(value as Status);
+        this.reportVideoViewport();
       } else if (path === this.active && value.type === "cursor") {
         this.events.cursor(value.generation, value.cursor);
       } else if (path === this.active && value.type === "waiting") {
@@ -110,11 +113,19 @@ export class RemoteSession {
     this.choose();
     if (this.active) {
       const { rtt, loss } = this.active;
+      this.reportVideoViewport();
       this.active.feedback(this.events.age());
       this.events.diagnostic(rtt, loss);
     } else if (this.paths.every(path => path.problem)) {
       this.events.warning(this.paths.map(path => path.problem).filter(Boolean)[0] ?? "Looking for the host…");
     }
+  }
+
+  private reportVideoViewport(): void {
+    if (this.host.role !== "view" || !this.active?.viable || !this.revision) return;
+    const size = this.events.videoViewport();
+    if (!size || (size[0] === this.sentVideoViewport?.[0] && size[1] === this.sentVideoViewport?.[1])) return;
+    if (this.active.send("control", { type: "video_viewport", size })) this.sentVideoViewport = size;
   }
 
   choose(): void {
@@ -145,6 +156,7 @@ export class RemoteSession {
     this.revision = 0;
     this.displayCatalog = null;
     this.events.displays(null);
+    this.sentVideoViewport = null;
     this.wins = 0;
     this.winner = null;
     this.lastSwitch = performance.now();
@@ -244,19 +256,21 @@ class Path {
     }
   }
 
-  send(label: string, data: object): void {
+  send(label: string, data: object): boolean {
     const channel = this.channels[label];
-    if (channel?.readyState !== "open") return;
-    if (label === "fast" && channel.bufferedAmount >= 2400) return;
+    if (channel?.readyState !== "open") return false;
+    if (label === "fast" && channel.bufferedAmount >= 2400) return false;
     if (label === "control" && channel.bufferedAmount >= 8192) {
       // Restart a congested control path so the host releases held inputs.
       this.reset();
-      return;
+      return false;
     }
     try {
       channel.send(JSON.stringify(data));
+      return true;
     } catch {
       if (label === "control") this.reset();
+      return false;
     }
   }
 

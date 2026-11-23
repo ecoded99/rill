@@ -187,6 +187,9 @@ enum ClientMessage {
     },
     Deactivate,
     SelectDisplay { id: String },
+    VideoViewport {
+        size: [u32; 2],
+    },
     Ping {
         id: u32,
         #[serde(default)]
@@ -741,10 +744,19 @@ fn video_encoder_input_fits_both_rendered_axes_and_the_link_profile() {
             cap,
             &[Some(request.viewport())],
             Some(request),
+            None,
             &mut rgba,
         );
         assert_eq!((video.buffer.width(), video.buffer.height()), expected);
     }
+
+    let desktop = Some([1771, 996]);
+    let (limit, _, rate) = video_settings(Profile::Full, Role::View, desktop);
+    assert_eq!((limit, rate), (1920, 4_000_000));
+    let video = to_video(&frame, limit, &[], None, desktop, &mut rgba);
+    assert_eq!((video.buffer.width(), video.buffer.height()), (1770, 994));
+    assert_eq!(video_settings(Profile::Full, Role::View, None), (1080, 30, 1_600_000));
+    assert_eq!(video_settings(Profile::Balanced, Role::View, desktop), Profile::Balanced.settings(Role::View));
 }
 
 async fn run_peer(
@@ -802,9 +814,10 @@ async fn run_peer(
     let mut feedback = Sample::default();
     let mut pinned = None;
     let mut detail_request = None;
+    let mut desktop_viewport = None;
     let mut last_activity = None;
     let mut bitrate = 0u32;
-    set_sender(&sender, Profile::Patches, device.role);
+    set_sender(&sender, Profile::Patches, device.role, None);
     loop {
         if gate.closed() { break; }
         tokio::select! {
@@ -840,6 +853,7 @@ async fn run_peer(
                             announced_displays = None;
                             pinned = None;
                             detail_request = None;
+                            desktop_viewport = None;
                             viewport_changed = None;
                             settled_viewport = None;
                             patch_window = if independent_patches { 3 } else { 1 };
@@ -858,6 +872,15 @@ async fn run_peer(
                         if !gate.closed() && leases.controls(&device, &id) && signal.elapsed() <= Duration::from_millis(2400)
                             && rill.screen.select(&source).unwrap_or(false) {
                             leases.held.release();
+                        }
+                    }
+                    ClientMessage::VideoViewport { size } if channel == Channel::Control && device.role == Role::View => {
+                        if size.iter().all(|value| (1..=65_536).contains(value)) && desktop_viewport != Some(size) {
+                            desktop_viewport = Some(size);
+                            set_sender(&sender, configured, device.role, desktop_viewport);
+                            next_frame = Instant::now();
+                            last_content = None;
+                            last_present = None;
                         }
                     }
                     ClientMessage::Ping { id, bytes, bandwidth_probe } if channel == Channel::Fast => {
@@ -1004,7 +1027,7 @@ async fn run_peer(
                         next_frame = now;
                     } else {
                         rill.screen.viewers.fetch_sub(1, Ordering::Relaxed);
-                        set_sender(&sender, Profile::Patches, device.role);
+                        set_sender(&sender, Profile::Patches, device.role, None);
                         configured = Profile::Patches;
                         video_since = None;
                         continue;
@@ -1139,7 +1162,7 @@ async fn run_peer(
                         video_loss = 0.0;
                     }
                     if desired > configured {
-                        let (_, _, maximum) = desired.settings(device.role);
+                        let (_, _, maximum) = video_settings(desired, device.role, desktop_viewport);
                         // Seed WebRTC's independent startup estimate from the measured link.
                         // Keep its floor unset so it can still react to congestion.
                         let start = (bitrate * 4 / 5).min(maximum);
@@ -1149,7 +1172,7 @@ async fn run_peer(
                         });
                     }
                     configured = desired;
-                    set_sender(&sender, configured, device.role);
+                    set_sender(&sender, configured, device.role, desktop_viewport);
                 }
                 let hold_video = hold_video_until.is_some();
                 if fresh_geometry || mode_changed || hold_video != was_holding_video
@@ -1187,7 +1210,7 @@ async fn run_peer(
                     next_cursor = now + Duration::from_millis(u64::from((24_000_000 / bitrate).max(32)));
                 }
                 if now < next_frame { continue; }
-                let (max_width, fps, _) = configured.settings(device.role);
+                let (max_width, fps, _) = video_settings(configured, device.role, desktop_viewport);
                 let focus = pinned.or_else(|| last_activity.filter(|(_, since)| since.elapsed() <= Duration::from_secs(2)).map(|value| value.0))
                     .or(frame.cursor).or(frame.activity).unwrap_or((0.5, 0.5));
                 if configured == Profile::Patches {
@@ -1249,7 +1272,7 @@ async fn run_peer(
                             } else {
                                 [pinned_region.or_else(|| (configured == Profile::Economy).then(|| Region::around(focus, 0.2, 0.2))), None, None]
                             };
-                            video.capture_frame(&to_video(&frame, max_width, &regions, detail_request, &mut rgba));
+                            video.capture_frame(&to_video(&frame, max_width, &regions, detail_request, desktop_viewport, &mut rgba));
                             last_content = content;
                             last_video = Some(now);
                         }
@@ -1268,10 +1291,21 @@ async fn run_peer(
     pc.close();
 }
 
-fn set_sender(sender: &RtpSender, profile: Profile, role: Role) {
+fn video_settings(profile: Profile, role: Role, desktop_viewport: Option<[u32; 2]>) -> (u32, u32, u32) {
+    let (limit, fps, rate) = profile.settings(role);
+    if profile == Profile::Full && role == Role::View
+        && desktop_viewport.is_some_and(|[w, h]| w.max(h) > limit)
+    {
+        (1920, fps, 4_000_000)
+    } else {
+        (limit, fps, rate)
+    }
+}
+
+fn set_sender(sender: &RtpSender, profile: Profile, role: Role, desktop_viewport: Option<[u32; 2]>) {
     let mut params = sender.parameters();
     params.set_degradation_preference(DegradationPreference::MaintainResolution);
-    let (_, fps, rate) = profile.settings(role);
+    let (_, fps, rate) = video_settings(profile, role, desktop_viewport);
     for encoding in &mut params.encodings {
         encoding.active = profile != Profile::Patches;
         encoding.max_framerate = Some(fps as f64);
@@ -1299,9 +1333,10 @@ fn to_video(
     maximum: u32,
     regions: &[Option<Region>],
     detail: Option<DetailRequest>,
+    desktop_viewport: Option<[u32; 2]>,
     rgba: &mut Vec<u8>,
 ) -> VideoFrame<I420Buffer> {
-    let rendered = detail.and_then(DetailRequest::rendered);
+    let rendered = detail.and_then(DetailRequest::rendered).or(desktop_viewport);
     let (width, height) = patches::fit_viewer(
         frame.geometry.width,
         frame.geometry.height,

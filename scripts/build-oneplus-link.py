@@ -51,7 +51,7 @@ replace("host/src/rtc.rs", "let (width, height) = Patches::dimensions(&frame);",
                         tracing::info!(target: "rill_oneplus_lab", generation=epoch, bitrate,
                             video=u8::from(configured != Profile::Patches), hold=u8::from(hold_video), "lab status");
                     }''')
-replace("host/src/rtc.rs", "video.capture_frame(&to_video(&frame, max_width, &regions, detail_request, &mut rgba));", '''let output = to_video(&frame, max_width, &regions, detail_request, &mut rgba);
+replace("host/src/rtc.rs", "video.capture_frame(&to_video(&frame, max_width, &regions, detail_request, desktop_viewport, &mut rgba));", '''let output = to_video(&frame, max_width, &regions, detail_request, desktop_viewport, &mut rgba);
                             let submitted = video.capture_frame(&output);
                             if rill.synthetic && submitted {
                                 tracing::trace!(target: "rill_oneplus_lab", generation=epoch,
