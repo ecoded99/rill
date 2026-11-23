@@ -71,6 +71,12 @@ impl Leases {
             .is_some_and(|lease| lease.session == session)
     }
 
+    fn controls(&self, device: &Device, session: &str) -> bool {
+        device.role == Role::Control
+            && self.controller_device.as_deref() == Some(device.id.as_str())
+            && self.active(device, session)
+    }
+
     fn release(&mut self, device: &Device, session: &str) {
         if self.active(device, session) {
             self.active.remove(&device.id);
@@ -81,6 +87,26 @@ impl Leases {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn active_viewer_and_superseded_controller_cannot_control() {
+    let device = |id: &str, role| Device {
+        id: id.into(), label: id.into(), public_key: String::new(), role,
+    };
+    let viewer = device("viewer", Role::View);
+    let controller = device("controller", Role::Control);
+    let replacement = device("replacement", Role::Control);
+    let mut leases = Leases::default();
+    assert!(leases.activate(&viewer, "view", 1));
+    assert!(!leases.controls(&viewer, "view"));
+    assert!(leases.activate(&controller, "initial", 1));
+    assert!(!leases.controls(&controller, "wrong"));
+    assert!(leases.controls(&controller, "initial"));
+    assert!(leases.activate(&replacement, "new", 1));
+    assert!(!leases.controls(&controller, "initial"));
+    assert!(leases.controls(&replacement, "new"));
 }
 
 struct Peer {
@@ -800,7 +826,7 @@ async fn run_peer(
                             continue;
                         }
                         let mut leases = rill.leases.lock().unwrap();
-                        if !leases.active(&device, &id) || signal.elapsed() > Duration::from_millis(2400) {
+                        if !leases.controls(&device, &id) || signal.elapsed() > Duration::from_millis(2400) {
                             continue;
                         }
                         if matches!(command, Input::Release) {
@@ -810,7 +836,7 @@ async fn run_peer(
                         if let Some(display) = geometry.filter(|display| display.revision == revision) {
                             if reliable || serial > input_serial {
                                 input_serial = input_serial.max(serial);
-                                leases.held.apply(command, display, rill.synthetic);
+                                leases.held.apply(command.clone(), display, rill.synthetic);
                                 leases.last_input = Some(Instant::now());
                                 if let Input::Button { x, y, button: 0, down: true } = command {
                                     rill.screen.click_test_target(x, y);
@@ -820,7 +846,7 @@ async fn run_peer(
                                         last_activity = Some(((x, y), Instant::now()));
                                         next_frame = Instant::now();
                                     }
-                                    Input::Key { down: true, .. } => {
+                                    Input::Key { down: true, .. } | Input::Text { .. } => {
                                         let now = Instant::now();
                                         if let Some(point) = rill.screen.frames.borrow().as_ref().and_then(|frame| frame.activity) {
                                             last_activity = Some((point, now));
@@ -948,7 +974,7 @@ async fn run_peer(
                         "generation":epoch, "revision":frame.geometry.revision, "width":width, "height":height,
                         "source_width":frame.geometry.width, "source_height":frame.geometry.height,
                         "tile_cache":true,"detail_pipeline":true,"keep_view_lease":device.role == Role::View,
-                        "compact_focus":device.role == Role::View,
+                        "compact_focus":device.role == Role::View, "text_input":true,
                         "bitrate":bitrate, "rtt":feedback.rtt, "cursor":frame.cursor, "cursor_seq":cursor_seq,
                     }));
                     last_status = Some(now);

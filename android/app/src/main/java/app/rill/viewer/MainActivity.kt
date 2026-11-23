@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.WindowManager
 import android.view.TextureView
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -77,6 +78,14 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
     private val viewer by viewModels<ViewerModel>()
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        viewer.remoteInput.hardwareKey(event) || super.dispatchKeyEvent(event)
+
+    override fun onPause() {
+        viewer.remoteInput.release()
+        super.onPause()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -136,6 +145,11 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         private set
     private var engine: RtcEngine? = null
     private var session: Session? = null
+    internal val remoteInput = RemoteInput(
+        ready = { host?.canControl == true && path != null && warning.isEmpty() && (picture?.inputRevision ?: 0) != 0 },
+        picture = { picture },
+        send = { event, fields -> session?.input(event, fields) == true },
+    )
     @Volatile private var lastFrame = 0L
     private var displayReady = false
 
@@ -176,6 +190,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
     }
 
     fun disconnect() {
+        if (remoteInput.touchpad) remoteInput.changeTouchpad(false) else remoteInput.release()
         session?.close()
         session = null
         host = null
@@ -204,6 +219,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
     }
 
     override fun route(route: Route?) {
+        remoteInput.release()
         path = route
         lastFrame = 0
         displayReady = false
@@ -213,6 +229,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
     override fun track(track: VideoTrack?) { this.track = track }
     override fun picture(picture: Picture) {
         val previous = this.picture
+        if (previous != null && previous.inputRevision != picture.inputRevision) remoteInput.release()
         if (previous != null && (picture.sourceWidth != previous.sourceWidth || picture.sourceHeight != previous.sourceHeight)) {
             clearDetail()
         }
@@ -239,6 +256,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
     override fun clearDetail() { detailTiles.clear(); readingStrip = null }
     override fun removeDetail(key: Int) { detailTiles.remove(key) }
     override fun warning(message: String) {
+        remoteInput.release()
         displayReady = false
         lastFrame = 0
         warning = message
@@ -264,6 +282,7 @@ private val centerSaver = listSaver<Offset, Float>(
 @Composable
 private fun Viewer(model: ViewerModel) {
     var toolsOpen by rememberSaveable { mutableStateOf(true) }
+    var keyboardOpen by remember { mutableStateOf(false) }
     val context = LocalContext.current
     DisposableEffect(context) {
         val window = (context as ComponentActivity).window
@@ -283,7 +302,13 @@ private fun Viewer(model: ViewerModel) {
             }
         }
     }
-    BackHandler { if (toolsOpen) toolsOpen = false else model.disconnect() }
+    BackHandler {
+        if (model.remoteInput.touchpad && !toolsOpen) toolsOpen = true
+        else if (toolsOpen) toolsOpen = false else model.disconnect()
+    }
+    if (keyboardOpen && model.host?.canControl == true) {
+        RemoteKeyboard(model.remoteInput, model.picture?.textInput == true) { keyboardOpen = false }
+    }
     var requestedZoom by rememberSaveable { mutableFloatStateOf(1f) }
     var fillMode by rememberSaveable { mutableStateOf(false) }
     var center by rememberSaveable(stateSaver = centerSaver) { mutableStateOf(Offset(.5f, .5f)) }
@@ -394,15 +419,19 @@ private fun Viewer(model: ViewerModel) {
                         }
                     }
                     Canvas(Modifier.fillMaxSize()) {
-                        if (picture.pointerX != null && picture.pointerY != null) {
-                            val point = androidx.compose.ui.geometry.Offset(size.width * picture.pointerX, size.height * picture.pointerY)
+                        val pointer = model.remoteInput.pointer ?: if (picture.pointerX != null && picture.pointerY != null)
+                            Offset(picture.pointerX, picture.pointerY) else null
+                        if (pointer != null) {
+                            val point = Offset(size.width * pointer.x, size.height * pointer.y)
                             drawCircle(Color(0xff102522), 3.dp.toPx() / zoom, point)
                             drawCircle(Color.White, 2.dp.toPx() / zoom, point)
                         }
                     }
                 }
             }
-            Box(Modifier.matchParentSize()
+            if (model.remoteInput.touchpad) Box(Modifier.matchParentSize().remoteTouchpad(model.remoteInput,
+                camera.width.toFloat(), camera.height.toFloat()))
+            else Box(Modifier.matchParentSize()
                 .pointerInput(camera) {
                     detectTapGestures(onTap = { toolsOpen = !toolsOpen }, onDoubleTap = { point ->
                         if (zoom > 1f) reset(false) else transform(point, Offset.Zero, 2f)
@@ -428,7 +457,7 @@ private fun Viewer(model: ViewerModel) {
                 transform(Offset(camera.window.width / 2f, camera.window.height / 2f), Offset.Zero, it)
                 if (!camera.canEnlarge(zoom)) model.focus(viewport.value, settled = true)
             },
-            fit = { reset(false) }, fill = { reset(true) })
+            fit = { reset(false) }, fill = { reset(true) }, keyboard = { keyboardOpen = true })
     }
 }
 

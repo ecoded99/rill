@@ -487,8 +487,8 @@ async function createInvite(role: Role): Promise<void> {
   try {
     inviteCode = await invoke<string>("invite_device", { role });
     const qr = byId<HTMLCanvasElement>("invite-qr");
-    qr.hidden = role !== "view";
-    if (role === "view") await QRCode.toCanvas(qr, inviteCode, { width: 208, margin: 3, errorCorrectionLevel: "M" });
+    qr.hidden = false;
+    await QRCode.toCanvas(qr, inviteCode, { width: 208, margin: 3, errorCorrectionLevel: "M" });
     text("copy-status", role === "view" ? "Scan in Rill for Android or paste the code." : "Paste the code into Rill on your other PC.");
     show("invitation", true);
   } catch (error) { text("host-error", asError(error)); }

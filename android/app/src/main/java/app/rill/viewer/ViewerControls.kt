@@ -31,7 +31,7 @@ private val SelectedText = Color(0xffa2f3d9)
 @Composable
 internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, modifier: Modifier,
                            zoom: Float, atFill: Boolean, canEnlarge: Boolean,
-                           zoomBy: (Float) -> Unit, fit: () -> Unit, fill: () -> Unit) {
+                           zoomBy: (Float) -> Unit, fit: () -> Unit, fill: () -> Unit, keyboard: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     BoxWithConstraints(modifier.background(ToolSurface).windowInsetsPadding(WindowInsets.displayCutout.only(
         WindowInsetsSides.Horizontal + if (top) WindowInsetsSides.Top else WindowInsetsSides.Bottom))) {
@@ -59,7 +59,8 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                         Text(model.host?.label.orEmpty(), style = MaterialTheme.typography.titleSmall,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text("View only · ${(zoom * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                        val permission = if (model.host?.canControl == true) "Full control" else "View only"
+                        Text("$permission · ${(zoom * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
                         model.path?.let { route ->
                             val stats = listOfNotNull(route.name, model.roundTrip.takeIf { it > 0 }?.let { "$it ms" },
                                 model.receivedKbps?.let { "$it kbps in" },
@@ -81,6 +82,19 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
                             onClick = { menu = false; zoomBy(1.25f) })
                     }
                     if (!inlineModes) HorizontalDivider()
+                    if (model.host?.canControl == true) {
+                        val input = model.remoteInput
+                        DropdownMenuItem(text = { Text(if (input.touchpad) "Stop controlling mouse" else "Use as touchpad") },
+                            onClick = { menu = false; input.changeTouchpad(!input.touchpad) })
+                        if (input.touchpad) {
+                            DropdownMenuItem(text = { Text(if (input.dragging) "Drop" else "Hold left button") },
+                                onClick = { menu = false; input.toggleDrag() })
+                            DropdownMenuItem(text = { Text("Right click") },
+                                onClick = { menu = false; input.click(2) })
+                        }
+                        DropdownMenuItem(text = { Text("Remote keyboard") }, onClick = { menu = false; keyboard() })
+                        HorizontalDivider()
+                    }
                     DropdownMenuItem(text = { Text("Disconnect") }, onClick = { menu = false; model.disconnect() })
                 }
             }

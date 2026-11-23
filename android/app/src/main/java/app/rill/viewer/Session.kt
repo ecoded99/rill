@@ -45,6 +45,8 @@ data class Picture(
     val pointerY: Float? = null,
     val sourceWidth: Int = width,
     val sourceHeight: Int = height,
+    val inputRevision: Int = 0,
+    val textInput: Boolean = false,
 )
 
 data class Viewport(val left: Float, val top: Float, val right: Float, val bottom: Float,
@@ -87,7 +89,7 @@ internal class Session(
     context: Context,
     private val scope: CoroutineScope,
     private val engine: RtcEngine,
-    host: Remote,
+    private val host: Remote,
     private val listener: SessionListener,
 ) {
     private val paths = host.routes.map { Path(host, it) }
@@ -111,6 +113,7 @@ internal class Session(
     private var wins = 0
     private var switched = 0L
     private var current: Picture? = null
+    private var inputSerial = 0
     private var working: Bitmap? = null
     private var overviewId = 0
     private var baseId = 0
@@ -166,6 +169,22 @@ internal class Session(
         active?.send("control", message("deactivate"))
         for (path in paths) path.reset()
         active = null
+    }
+
+    fun input(event: String, fields: JSONObject = JSONObject()): Boolean {
+        if (!host.canControl || closed) return false
+        val path = active?.takeIf { it.viable() } ?: return false
+        val picture = current
+        val revision = picture?.inputRevision ?: 0
+        if (event != "release" && revision == 0 || event == "text" && picture?.textInput != true) return false
+        val move = event == "move"
+        val sent = path.send(if (move) "fast" else "control", fields.put("type", "input")
+            .put("event", event).put("revision", revision).put("serial", ++inputSerial),
+            maxBuffered = if (move) 2400L else 8192L)
+        // A reliable command can be a key or button release. A broken control path
+        // must relinquish the lease instead of silently leaving input held.
+        if (!move && !sent) path.reset()
+        return sent
     }
 
     fun focus(viewport: Viewport, settled: Boolean = false) {
@@ -360,7 +379,8 @@ internal class Session(
                     pointer?.optDouble(0)?.toFloat() to pointer?.optDouble(1)?.toFloat()
                 } else current?.let { it.pointerX to it.pointerY } ?: (null to null)
                 val picture = Picture(data.getString("mode"), generation, width, height, x, y,
-                    data.optInt("source_width", width), data.optInt("source_height", height))
+                    data.optInt("source_width", width), data.optInt("source_height", height),
+                    inputRevision = data.optInt("revision"), textInput = data.optBoolean("text_input"))
                 current = picture
                 listener.picture(picture)
             }

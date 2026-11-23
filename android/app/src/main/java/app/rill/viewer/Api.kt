@@ -50,9 +50,11 @@ data class Route(val kind: String, val base: String) {
     }
 }
 
-data class Remote(val id: String, val key: String, val label: String, val routes: List<Route>) {
+data class Remote(val id: String, val key: String, val label: String, val routes: List<Route>, val role: String = "view") {
+    val canControl get() = role == "control"
+
     fun asJson(): JSONObject =
-        JSONObject().put("host", id).put("host_key", key).put("label", label)
+        JSONObject().put("host", id).put("host_key", key).put("label", label).put("role", role)
             .put("routes", JSONArray(routes.map { JSONObject().put("kind", it.kind).put("base", it.base) }))
 
     companion object {
@@ -66,7 +68,9 @@ data class Remote(val id: String, val key: String, val label: String, val routes
                 val entry = entries.getJSONObject(it)
                 Route(entry.getString("kind"), entry.getString("base")).apply { url(id) }
             }
-            return Remote(id, key, value.getString("label"), routes)
+            val role = value.optString("role", "view")
+            check(role == "view" || role == "control") { "Unknown device permission." }
+            return Remote(id, key, value.getString("label"), routes, role)
         }
     }
 }
@@ -129,7 +133,7 @@ object Api {
         val code = value.trim()
         check(code.startsWith("rill1.") && code.length <= 3000) { "Paste or scan a Rill pairing code." }
         val invite = JSONObject(String(unb64(code.drop(6)), Charsets.UTF_8))
-        check(invite.getInt("v") == 1 && invite.getString("role") == "view") { "Use the Android viewer invitation." }
+        check(invite.getInt("v") == 1 && invite.has("role")) { "Use a Rill pairing code." }
         val remote = Remote.parse(invite)
         val key = identity(remote, true)
         val (route, challenge) = firstChallenge(remote, key)
@@ -137,7 +141,7 @@ object Api {
         check(secret.size == 24)
         val data = JSONObject().put("label", label).put("invite_id", b64(hash(secret)))
         val grant = request(remote, route, "pair", challenge, key, data, secret)
-        check(grant.getString("role") == "view") { "The host did not issue a viewing grant." }
+        check(grant.getString("role") == remote.role) { "The host granted a different permission." }
         remote
     }
 

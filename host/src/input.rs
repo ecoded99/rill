@@ -2,7 +2,13 @@ use crate::screen::Geometry;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+const MAX_TEXT_UNITS: usize = 256;
+
+fn valid_text(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_TEXT_UNITS * 4 && text.encode_utf16().count() <= MAX_TEXT_UNITS
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Input {
     Move {
@@ -24,6 +30,7 @@ pub enum Input {
         key: u16,
         down: bool,
     },
+    Text { text: String },
     Release,
 }
 
@@ -46,7 +53,7 @@ impl HeldInput {
     }
 
     pub fn apply(&mut self, action: Input, display: Geometry, synthetic: bool) {
-        if synthetic {
+        if synthetic || matches!(&action, Input::Text { text } if !valid_text(text)) {
             return;
         }
         #[cfg(windows)]
@@ -79,6 +86,7 @@ impl HeldInput {
                     }
                 }
             }
+            Input::Text { text } => native::text(&text),
             Input::Release => self.release(),
             _ => {}
         }
@@ -218,9 +226,37 @@ mod native {
         })
     }
 
+    pub fn text(text: &str) {
+        let units = text.chars().filter(|ch| !ch.is_control()).flat_map(|ch| {
+                let mut units = [0; 2];
+                let count = ch.encode_utf16(&mut units).len();
+                units.into_iter().take(count)
+            });
+        let inputs: Vec<_> = units.flat_map(|unit| {
+            [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT {
+                    wScan: unit, dwFlags: flags, ..Default::default()
+                } },
+            })
+        }).collect();
+        if !inputs.is_empty() {
+            unsafe { SendInput(&inputs, size_of::<INPUT>() as i32); }
+        }
+    }
+
     fn send(input: INPUT) -> bool {
         unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn text_limit_counts_windows_utf16_units() {
+    assert!(valid_text(&"x".repeat(256)));
+    assert!(valid_text(&"🙂".repeat(128)));
+    assert!(!valid_text(&"🙂".repeat(129)));
+    assert!(!valid_text(""));
 }
 
 #[cfg(not(windows))]
@@ -234,6 +270,7 @@ mod native {
         false
     }
     pub fn scroll(_: i32) {}
+    pub fn text(_: &str) {}
     pub fn key(_: u16, _: bool) -> bool {
         false
     }
