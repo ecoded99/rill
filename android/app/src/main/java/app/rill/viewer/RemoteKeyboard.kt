@@ -12,6 +12,8 @@ import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.TextAttribute
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
@@ -255,6 +257,14 @@ private class RemoteImeView(context: Context, private val input: RemoteInput) : 
 
             override fun commitText(text: CharSequence?, newCursorPosition: Int) =
                 commit(text?.toString().orEmpty())
+
+            @RequiresApi(34)
+            override fun replaceText(start: Int, end: Int, text: CharSequence, newCursorPosition: Int,
+                                     textAttribute: TextAttribute?): Boolean {
+                if (!active() || start < 0 || end < start || end > composing.length) return false
+                val replacement = composing.replace(start, end, text).toString()
+                return commit(replacement)
+            }
 
             override fun finishComposingText() = commit(composing.toString())
 
