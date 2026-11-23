@@ -2,9 +2,9 @@
 
 Rill shares a Windows desktop with paired Windows and Android devices. It uses WebRTC video on capable links and can stream independent WebP updates when the connection slows. Devices paired with a full-control invitation can move the pointer and type. Viewing grants allow pan and zoom. The host prioritizes the pointer, recent input, or a pinned area.
 
-Viewers that support independent updates also use WebP for small changes on fast links. Wide motion uses video, with an encoder ceiling of 1.6 Mbps for a viewing grant. On Android, **kbps in** measures received transport payload. [WebRTC statistics](https://www.w3.org/TR/webrtc-stats/)
+Viewers that support independent updates also use WebP for small changes on fast links. Wide motion uses video. A large desktop viewer can request higher resolution and a higher encoder ceiling on a fast viewing link. On Android, **kbps in** measures received transport payload. [WebRTC statistics](https://www.w3.org/TR/webrtc-stats/)
 
-The Android viewer starts with a fast preview. The host then sends sharper tiles around the mouse and in the focused Windows window. When you zoom in, Rill sharpens the visible area starting near the center. Animation elsewhere on the desktop can continue while those pixels sharpen. The rate of refinement depends on available bandwidth.
+The Android viewer starts with video when the link supports it and uses patches on constrained links. On a quiet fast link, the viewer keeps showing video until the sharper tiles are ready. When you zoom in, Rill sharpens the visible area starting near the center. Animation elsewhere on the desktop can continue while those pixels sharpen. The rate of refinement depends on available bandwidth.
 
 Panning or zooming reuses detail already on the phone. The host sends newly visible tiles, replacements for changed pixels, and finer samples where the new zoom needs them. The phone can also reuse offscreen tiles when you pan back. The cache has a 32 MiB pixel budget. A new capture generation or connection resets the delivery records. During an interruption the viewer can continue displaying the last sharp image.
 
@@ -45,6 +45,7 @@ When both routes are available, the client starts with the first reachable one. 
 
 - Windows x64 uses Rust, MSVC 14.50 or later, clang-cl, Node.js, and the Windows SDK. Run [scripts/build-windows.ps1](scripts/build-windows.ps1) from a Visual Studio developer shell. The script uses a short Cargo target path and links the C++ runtime statically.
 - Android uses JDK 17 and Android SDK 36. From `android`, set `ANDROID_HOME` or configure `sdk.dir` in `local.properties`, then run `.\gradlew.bat :app:assembleDebug`. The installable preview APK is in `app/build/outputs/apk/debug`.
+- `scripts/test-oneplus.py` uses the dedicated OnePlus and a synthetic host. It reuses one saved test identity per role across worktrees and accepts `--role control` for full-control fixtures. The runner refuses to use an unrelated open viewer.
 - Build the relay with the Compose command above, or use `cargo build --locked --release -p rill-relay`.
 
 ## Verification

@@ -46,11 +46,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.IntOffset
@@ -349,7 +351,8 @@ private fun Viewer(model: ViewerModel) {
     var fillMode by rememberSaveable { mutableStateOf(false) }
     var center by rememberSaveable(stateSaver = centerSaver) { mutableStateOf(Offset(.5f, .5f)) }
     val picture = model.picture
-    BoxWithConstraints(Modifier.fillMaxSize().imePadding().clipToBounds().background(Color(0xff272b2d)),
+    BoxWithConstraints(Modifier.fillMaxSize().imePadding().clipToBounds().background(Color(0xff272b2d))
+        .semantics { testTagsAsResourceId = true },
         contentAlignment = Alignment.Center) {
         val aspect = picture?.let { it.sourceWidth.coerceAtLeast(1).toFloat() / it.sourceHeight.coerceAtLeast(1) } ?: (16f / 9)
         val density = LocalDensity.current
@@ -385,7 +388,7 @@ private fun Viewer(model: ViewerModel) {
             snapshotFlow { viewport.value }.collect { model.focus(it) }
         }
         Box(Modifier.fillMaxSize().padding(top = if (topBar) controlsHeight else 0.dp,
-            bottom = if (topBar) 0.dp else controlsHeight).clipToBounds().semantics {
+            bottom = if (topBar) 0.dp else controlsHeight).clipToBounds().testTag("viewer-" + model.host?.id).semantics {
                 contentDescription = "Desktop viewer"
                 onClick(label = if (toolsOpen) "Hide viewer controls" else "Show viewer controls") {
                     toolsOpen = !toolsOpen

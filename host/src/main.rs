@@ -53,6 +53,9 @@ async fn main() -> Result<()> {
     if tailscale {
         config.tailnet = rill_host::find_tailscale().await;
     }
+    if synthetic {
+        config.label = "Rill test fixture".into();
+    }
     let host = Host::start_with_options(&directory, config, synthetic, cap).await?;
     if let Some(role) = invite {
         println!("{}", host.invite(role)?);

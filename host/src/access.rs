@@ -287,6 +287,9 @@ mod tests {
         assert_eq!(grant.role, Role::View);
         assert!(host.pair(&call).is_err());
 
+        let mut host = Access::load(directory)?;
+        assert_eq!(host.devices().len(), 1);
+        assert_eq!(host.devices()[0].id, grant.id);
         call.action = "challenge".into();
         call.nonce = token();
         let challenge: serde_json::Value = decode(&host.challenge(&call)?.data)?;
@@ -297,6 +300,30 @@ mod tests {
         call.proof = b64(signed.to_bytes());
         assert_eq!(host.authenticate(&call)?.role, Role::View);
         assert!(host.authenticate(&call).is_err());
+
+        let control = host.invite(Role::Control, "Test host".into(), vec![])?;
+        let control: Invitation = decode(control.strip_prefix("rill1.").unwrap())?;
+        let secret = unb64(&control.code)?;
+        call.action = "challenge".into();
+        call.nonce = token();
+        let challenge: serde_json::Value = decode(&host.challenge(&call)?.data)?;
+        call.nonce = challenge["challenge"].as_str().unwrap().into();
+        call.action = "pair".into();
+        call.data = encode(json!({"label":"Android","invite_id":fingerprint(&secret)}))?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&secret)?;
+        mac.update(&call.signing_bytes(&host.id));
+        call.proof = b64(mac.finalize().into_bytes());
+        assert!(host.pair(&call).is_err());
+        assert_eq!(host.devices()[0].role, Role::View);
+
+        call.action = "challenge".into();
+        call.nonce = token();
+        let challenge: serde_json::Value = decode(&host.challenge(&call)?.data)?;
+        call.nonce = challenge["challenge"].as_str().unwrap().into();
+        call.action = "device".into();
+        call.data = encode(json!({}))?;
+        let signed: Signature = key.sign(&call.signing_bytes(&host.id));
+        call.proof = b64(signed.to_bytes());
         host.revoke(&grant.id)?;
         assert!(Access::load(directory)?.devices().is_empty());
         assert!(host.authenticate(&call).is_err());

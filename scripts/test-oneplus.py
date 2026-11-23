@@ -1,4 +1,4 @@
-"""Run Rill's view-only Android lifecycle checks on the dedicated OnePlus handset."""
+"""Run Rill's Android viewer checks on the dedicated OnePlus with synthetic fixtures."""
 
 import argparse
 import base64
@@ -65,6 +65,7 @@ class Phone:
     def __init__(self):
         self.adb, self.serial = select_device()
         self.test_host = None
+        self.test_role = None
 
     def run(self, *args, binary=False):
         return subprocess.check_output(
@@ -113,6 +114,8 @@ class Phone:
             self.run("shell", "input", "tap", *map(str, self.center(fit)))
 
     def disconnect(self):
+        if not self.active_fixture():
+            return
         self.controls()
         self.tap("Session options")
         self.tap("Disconnect")
@@ -120,33 +123,63 @@ class Phone:
     def launch(self):
         self.run("shell", "am", "start", "-W", "-n", PACKAGE + "/.MainActivity")
 
+    def identify_fixture(self, invitation):
+        data = json.loads(base64.urlsafe_b64decode(invitation.split(".")[1] + "==="))
+        self.test_host, self.test_role = data["host"], data["role"]
+
+    def active_fixture(self, ui=None):
+        if self.test_host is None:
+            return False
+        nodes = (self.ui() if ui is None else ui).iter("node")
+        return any(n.get("package") == PACKAGE and n.get("resource-id") == "viewer-" + self.test_host for n in nodes)
+
+    def check_open_viewer(self, ui):
+        viewer = any(n.get("package") == PACKAGE and n.get("content-desc") == "Desktop viewer" for n in ui.iter("node"))
+        if viewer and not self.active_fixture(ui):
+            raise RuntimeError("Disconnect the other viewer session before running the synthetic fixture")
+
+    def saved_fixture(self, ui):
+        for _ in range(24):
+            nodes = [n for n in ui.iter("node") if n.get("package") == PACKAGE]
+            target = next((n for n in nodes if n.get("resource-id") == "connect-" + self.test_host), None)
+            if target is not None:
+                return target
+            if any(n.get("text") == "Add a device" for n in nodes):
+                return None
+            page = next((n for n in nodes if n.get("scrollable") == "true"), None)
+            if page is None:
+                break
+            left, top, right, bottom = map(int, re.findall(r"\d+", page.get("bounds")))
+            x, height = (left + right) // 2, bottom - top
+            self.run("shell", "input", "swipe", str(x), str(top + height * 4 // 5),
+                     str(x), str(top + height // 5), "350")
+            ui = self.ui()
+        raise RuntimeError("Could not locate the synthetic fixture or the Add a device control")
+
     def connect(self, invitation=None, wait_for_picture=True):
         if invitation:
-            self.test_host = json.loads(base64.urlsafe_b64decode(invitation.split(".")[1] + "==="))["host"]
+            self.identify_fixture(invitation)
+        if self.test_host is None:
+            raise RuntimeError("The OnePlus runner needs a verified synthetic host identity")
         for _ in range(2):
             self.launch()
             ui = self.ui()
             labels = {
                 n.get("text") or n.get("content-desc") for n in ui.iter("node") if n.get("package") == PACKAGE
             }
-            if labels.intersection({"Remote screen", "Desktop viewer", "Add a device"}):
+            if labels.intersection({"Desktop viewer", "Devices", "Add a device"}):
                 break
             time.sleep(1)
         else:
             raise RuntimeError("The Rill activity did not open on the OnePlus")
-        if "Remote screen" in labels:
-            return
         if "Desktop viewer" in labels:
-            if wait_for_picture:
+            self.check_open_viewer(ui)
+            if wait_for_picture and "Remote screen" not in labels:
                 wait(lambda: self.find("Remote screen") is not None, 25, "existing session resumes")
             return
-        choices = [n for n in ui.iter("node") if n.get("resource-id", "").startswith("connect-")]
-        if self.test_host:
-            choices = [n for n in choices if n.get("resource-id") == "connect-" + self.test_host]
-        if len(choices) > 1:
-            raise RuntimeError("Open the dedicated test host on the OnePlus, then run with --existing")
-        if choices:
-            self.run("shell", "input", "tap", *map(str, self.center(choices[0])))
+        saved = self.saved_fixture(ui)
+        if saved is not None:
+            self.run("shell", "input", "tap", *map(str, self.center(saved)))
         elif invitation:
             self.tap("Add a device")
             editor = [n for n in self.ui().iter("node") if n.get("class") == "android.widget.EditText"][-1]
@@ -160,6 +193,8 @@ class Phone:
             raise RuntimeError("No saved OnePlus test pairing")
         if wait_for_picture:
             wait(lambda: self.find("Remote screen") is not None, 25, "fresh connection")
+            if not self.active_fixture():
+                raise RuntimeError("The connected viewer does not match the synthetic fixture")
 
     def sees(self, point, color):
         raw = self.run("exec-out", "screencap", "-p", binary=True)
@@ -822,6 +857,7 @@ def main():
     parser.add_argument(
         "--existing", action="store_true", help="Run checks against an already open test session"
     )
+    parser.add_argument("--role", choices=("view", "control"), default="view", help="Permission for the synthetic test pairing")
     parser.add_argument("--pan-only", action="store_true", help="Run the two calibrated pan checks")
     parser.add_argument("--edges-only", action="store_true", help="Exercise cropped edges, activity recreation and source changes")
     parser.add_argument(
@@ -864,9 +900,15 @@ def main():
     if args.existing and (args.viewport_only or args.edges_only or args.cap_kbps is not None):
         parser.error("Viewport telemetry and bandwidth caps require a runner-owned synthetic host")
     phone = Phone()
+    state = Path(os.environ["LOCALAPPDATA"]) / "RillOnePlusLab" / args.role
+    identity_file = state / "fixture-host.txt"
     if args.apk:
         phone.run("install", "-r", str(args.apk))
     if args.existing:
+        phone.test_host = identity_file.read_text(encoding="ascii").strip() if identity_file.is_file() else ""
+        if not re.fullmatch(r"[\w-]{43}", phone.test_host):
+            raise RuntimeError("Run the synthetic host once before using --existing")
+        phone.test_role = args.role
         phone.connect()
         if args.measure_motion:
             measure_motion(phone)
@@ -879,7 +921,7 @@ def main():
         return
     port = "35841"
     mapping = "tcp:" + port
-    host_args = [args.host, "--synthetic", "--port", port, "--state", ROOT / ".rill-test/oneplus-host"]
+    host_args = [args.host, "--synthetic", "--port", port, "--state", state]
     if args.cap_kbps is not None:
         host_args.extend(["--cap-kbps", str(args.cap_kbps)])
     if any(mapping in line.split() for line in phone.run("reverse", "--list").splitlines()):
@@ -902,7 +944,7 @@ def main():
             link = ShapedLink(ROOT, phone, HOST_FLAGS)
             fixture_env.update(link.env)
         host = subprocess.Popen(
-            [*host_args, "--view-invite"],
+            [*host_args, "--" + args.role + "-invite"],
             stdout=subprocess.PIPE,
             text=True,
             env=fixture_env,
@@ -913,7 +955,11 @@ def main():
             (line.strip() for line in host.stdout if re.fullmatch(r"rill1\.[\w-]+", line.strip())), None
         )
         if code is None:
-            raise RuntimeError("Test host did not issue a viewing invitation")
+            raise RuntimeError("Test host did not issue a pairing invitation")
+        phone.identify_fixture(code)
+        identity_file.write_text(phone.test_host, encoding="ascii")
+        phone.launch()
+        phone.check_open_viewer(phone.ui())
 
         reports = deque(maxlen=32)
         encoded = deque(maxlen=256)
@@ -1005,7 +1051,7 @@ def main():
                 restart_check(phone, restart)
     finally:
         try:
-            if session_opened and phone.find("Desktop viewer") is not None:
+            if session_opened and phone.active_fixture():
                 phone.disconnect()
         finally:
             try:

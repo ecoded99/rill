@@ -132,7 +132,7 @@ def run(phone, invitation, link, events, publish, output, trials, package, fit_t
                 if status["video"]:
                     submitted = until(lambda: event("video submitted", activation), 5, "video input dimensions")
                     first["submitted_pixels"] = [submitted["width"], submitted["height"]]
-                record = dict(trial=index + 1, role="view", startup=first, rates=[])
+                record = dict(trial=index + 1, role=phone.test_role, startup=first, rates=[])
                 record["rates"].append(dict(profile=link.profile.copy(), forwarded=traffic()))
                 records.append(record)
                 publish_json(output, records)
