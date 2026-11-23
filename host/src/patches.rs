@@ -533,6 +533,21 @@ impl Patches {
         fit(frame.geometry.width, frame.geometry.height, 480)
     }
 
+    pub fn fit_refined(&self, frame: &Frame, request: DetailRequest) -> bool {
+        self.overview
+            && self.base_ack == self.base_sent
+            && self.detail.request == request.id
+            && self.detail.pending.is_empty()
+            && self.detail_base.as_ref().is_some_and(|base| {
+                self.detail.completed.is_some_and(|scene| scene.content == base.content)
+                    && base.frame.geometry == frame.geometry
+                    && match (&base.frame.damage, &frame.damage) {
+                        (Some(old), Some(new)) => old.serial == new.serial,
+                        _ => base.frame.pixels.as_raw() == frame.pixels.as_raw(),
+                    }
+            })
+    }
+
     pub fn ready(&mut self, now: Instant, rtt_ms: u32, window: usize) -> bool {
         let timeout = Duration::from_millis((rtt_ms * 3).clamp(500, 4_000).into());
         self.detail.rtt = rtt_ms;
@@ -1775,6 +1790,31 @@ mod tests {
                 field(data, 44),
             )),
         );
+    }
+
+    #[test]
+    fn fit_handoff_waits_for_acknowledged_detail_of_the_current_view() {
+        let (frame, mut request) = pipeline_fixture(RgbImage::from_pixel(128, 128, Rgb([24, 55, 96])));
+        request.render_size = Some([96, 96]);
+        let mut patches = Patches::default();
+        let next = |p: &mut Patches| p.next(&frame, (0.5, 0.5), 1, 480_000, true, Some(request));
+
+        let base = next(&mut patches).unwrap();
+        assert!(!patches.fit_refined(&frame, request));
+        patches.acknowledge(field(&base, 4));
+        let tile = next(&mut patches).unwrap();
+        assert_eq!(field(&tile, 52), 1);
+        assert!(!patches.fit_refined(&frame, request));
+        detail_ack(&mut patches, &tile);
+        assert!(next(&mut patches).is_none());
+        assert!(patches.fit_refined(&frame, request));
+
+        let newer_request = DetailRequest { id: request.id + 1, ..request };
+        assert!(!patches.fit_refined(&frame, newer_request));
+        let (changed, _) = pipeline_fixture(RgbImage::from_pixel(128, 128, Rgb([9, 8, 7])));
+        assert!(!patches.fit_refined(&changed, request));
+        patches.reset(false);
+        assert!(!patches.fit_refined(&frame, request));
     }
 
     #[test]

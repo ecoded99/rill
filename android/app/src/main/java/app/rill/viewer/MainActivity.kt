@@ -255,7 +255,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         }
         if (picture.generation != this.picture?.generation || picture.mode != this.picture?.mode) {
             lastFrame = 0
-            if (warning.isEmpty()) warning = "Waiting for a fresh image…"
+            if (!picture.holdVideo && warning.isEmpty()) warning = "Waiting for a fresh image…"
         } else if (picture.mode == "video" && frameAge() > 3200 && warning.isEmpty()) {
             warning = "Waiting for a fresh image…"
         }

@@ -833,6 +833,7 @@ def main():
     parser.add_argument("--cap-kbps", type=int, help="Limit the synthetic host's bandwidth estimate in kbps")
     parser.add_argument("--sharpen-link", help="Comma-separated UDP link profiles in kbps (32,128,1000); requires the shaped test host")
     parser.add_argument("--startup-network", action="store_true", help="Measure cold frames and changes from 8 Mbps to 128, 32, and 1000 kbps")
+    parser.add_argument("--fit-transition", action="store_true", help="Check visible sharpness throughout the 8 Mbps fit handoff instead of changing rates")
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--results", type=Path, default=ROOT / ".rill-test/pan-sharpen.json")
     parser.add_argument("--resume", action="store_true", help="Skip completed rate/trial pairs in --results")
@@ -843,6 +844,8 @@ def main():
     args = parser.parse_args()
     if args.startup_network and (args.existing or args.sharpen_link or args.cap_kbps is not None or args.trials < 1):
         parser.error("--startup-network requires its own shaped host and at least one trial")
+    if args.fit_transition and not args.startup_network:
+        parser.error("--fit-transition requires --startup-network")
     if args.dense_text and not args.reading_edges:
         args.read_center = True
     if args.read_center and (not args.sharpen_link or args.reading_edges or args.outage_only or args.pan_only):
@@ -946,7 +949,7 @@ def main():
         if args.startup_network:
             from oneplus_startup import run
             session_opened = True
-            run(phone, code, link, startup_events, publish, args.results, args.trials, PACKAGE)
+            run(phone, code, link, startup_events, publish, args.results, args.trials, PACKAGE, args.fit_transition)
             return
         phone.run("shell", "am", "force-stop", PACKAGE)
         phone.connect(code)

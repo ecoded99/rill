@@ -66,7 +66,7 @@ def until(find, seconds, label):
     raise RuntimeError(f"Timed out waiting for {label}")
 
 
-def run(phone, invitation, link, events, publish, output, trials, package):
+def run(phone, invitation, link, events, publish, output, trials, package, fit_transition=False):
     records = []
     images = [fixture(index) for index in range(len(MARKERS))]
     rotation = phone.run("shell", "wm", "user-rotation").strip().split()
@@ -137,6 +137,11 @@ def run(phone, invitation, link, events, publish, output, trials, package):
                 records.append(record)
                 publish_json(output, records)
                 print("OnePlus startup", first, flush=True)
+                if fit_transition:
+                    assert_fit_transition(first, activation, samples, event, record)
+                    publish_json(output, records)
+                    print("OnePlus fit handoff", record["fit_handoff"], flush=True)
+                    continue
                 for rate, marker in ((128, 1), (32, 2), (1000, 3)):
                     changed = time.monotonic()
                     link.configure(rate, 181 + index)
@@ -201,3 +206,25 @@ def run(phone, invitation, link, events, publish, output, trials, package):
                 sampler.join(timeout=32)
     finally:
         phone.run("shell", "wm", "user-rotation", *rotation)
+
+
+def assert_fit_transition(first, activation, samples, event, record):
+    if first["mode"] != "video" or first["stripe_amplitude"] < 30:
+        raise RuntimeError("Fit handoff requires a sharp first video picture")
+    hold = until(lambda: event("status", activation, lambda e: e.get("hold") == 1), 8, "fit handoff starts")
+    released = until(lambda: event("status", hold["at"], lambda e: e.get("hold") == 0), 8, "fit handoff ends")
+    if released["generation"] != hold["generation"] or released["video"]:
+        raise RuntimeError("Fit handoff did not complete in the staged patch generation")
+    settled = until(lambda: next((item for item in samples.copy() if item[0] >= released["at"] + .5), None),
+                    5, "capture after handoff")
+    observed = [(began, data) for began, ended, data in samples.copy()
+                if ended > activation + (first["upper_ms"] + 1) / 1000 and began <= settled[0]]
+    during = sum(hold["at"] <= began < released["at"] for began, _ in observed)
+    if not during or not observed:
+        raise RuntimeError("No captures sampled the fit handoff")
+    minimum = min(data["stripe_amplitude"] if data and data["marker"] == 0 else 0 for _, data in observed)
+    record["fit_handoff"] = dict(start_ms=round(1000 * (hold["at"] - activation)),
+                                 reveal_ms=round(1000 * (released["at"] - activation)),
+                                 captures_during=during, minimum_stripe_amplitude=minimum)
+    if minimum < first["stripe_amplitude"] * .85:
+        raise RuntimeError(f"Visible stripe contrast dropped during the fit handoff: {record['fit_handoff']}")

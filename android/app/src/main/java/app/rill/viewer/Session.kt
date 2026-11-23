@@ -48,6 +48,7 @@ data class Picture(
     val inputRevision: Int = 0,
     val textInput: Boolean = false,
     val display: String? = null,
+    val holdVideo: Boolean = false,
 )
 
 data class Viewport(val left: Float, val top: Float, val right: Float, val bottom: Float,
@@ -347,6 +348,7 @@ internal class Session(
         if (path != null) {
             listener.track(path.track)
             val activate = message("activate").put("serial", ++serial).put("independent_patches", true)
+                .put("fit_handoff", true)
             focusUpdate = scope.launch {
                 // Both messages share the reliable channel. A congested uplink can
                 // reject a local send before WebRTC has queued it for delivery.
@@ -408,7 +410,13 @@ internal class Session(
                     lastViewport = null
                     sentViewport = -1
                 }
-                if (generation != current?.generation) {
+                val mode = data.getString("mode")
+                val previous = current
+                val newGeneration = generation != previous?.generation
+                val holdVideo = !sourceChanged && mode == "patches" && data.optBoolean("hold_video") &&
+                    (if (newGeneration) previous?.mode == "video" && listener.frameAge() in 1..3200
+                    else previous?.holdVideo == true)
+                if (newGeneration) {
                     working = null
                     overviewId = 0
                     baseId = 0
@@ -420,11 +428,13 @@ internal class Session(
                     val pointer = data.optJSONArray("cursor")
                     pointer?.optDouble(0)?.toFloat() to pointer?.optDouble(1)?.toFloat()
                 } else current?.let { it.pointerX to it.pointerY } ?: (null to null)
-                val picture = Picture(data.getString("mode"), generation, width, height, x, y,
+                val picture = Picture(mode, generation, width, height, x, y,
                     data.optInt("source_width", width), data.optInt("source_height", height),
-                    inputRevision = data.optInt("revision"), textInput = data.optBoolean("text_input"), display = display)
+                    inputRevision = data.optInt("revision"), textInput = data.optBoolean("text_input"),
+                    display = display, holdVideo = holdVideo)
                 current = picture
                 listener.picture(picture)
+                if (!newGeneration && previous?.holdVideo == true && !holdVideo) publishPatch()
             }
         }
     }
@@ -451,6 +461,11 @@ internal class Session(
         val stamp = detailIds.remove(key) ?: return
         detailPixels -= stamp.pixels
         listener.removeDetail(key)
+    }
+
+    private fun publishPatch() {
+        if (current?.holdVideo == true) return
+        working?.let { listener.patch(it.copy(Bitmap.Config.ARGB_8888, false)) }
     }
 
     private fun onPixels(path: Path, payload: ByteArray) {
@@ -535,7 +550,7 @@ internal class Session(
             assemblies.clear()
             patchIds.clear()
             invalidated?.forEach(::removeDetail)
-            listener.patch(moved.copy(Bitmap.Config.ARGB_8888, false))
+            publishPatch()
             path.send("control", message("patch_ack").put("id", id))
             return
         }
@@ -559,7 +574,7 @@ internal class Session(
             } else if (overview) clearDetail() else invalidateDetail(picture, x, y, width, height)
             Canvas(base).drawBitmap(decoded, null, Rect(x, y, x + width, y + height), Paint(Paint.FILTER_BITMAP_FLAG))
             if (!overview) patchIds[tile] = id
-            listener.patch(base.copy(Bitmap.Config.ARGB_8888, false))
+            publishPatch()
             path.send("control", message("patch_ack").put("id", id))
         } finally {
             decoded.recycle()

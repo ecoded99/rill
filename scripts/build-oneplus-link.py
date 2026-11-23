@@ -49,7 +49,7 @@ replace("host/src/rtc.rs", "if accepted {\n                            signal", 
 replace("host/src/rtc.rs", "let (width, height) = Patches::dimensions(&frame);", '''let (width, height) = Patches::dimensions(&frame);
                     if rill.synthetic {
                         tracing::info!(target: "rill_oneplus_lab", generation=epoch, bitrate,
-                            video=u8::from(configured != Profile::Patches), "lab status");
+                            video=u8::from(configured != Profile::Patches), hold=u8::from(hold_video), "lab status");
                     }''')
 replace("host/src/rtc.rs", "video.capture_frame(&to_video(&frame, max_width, &regions, detail_request, &mut rgba));", '''let output = to_video(&frame, max_width, &regions, detail_request, &mut rgba);
                             let submitted = video.capture_frame(&output);
