@@ -47,6 +47,7 @@ data class Picture(
     val sourceHeight: Int = height,
     val inputRevision: Int = 0,
     val textInput: Boolean = false,
+    val display: String? = null,
 )
 
 data class Viewport(val left: Float, val top: Float, val right: Float, val bottom: Float,
@@ -75,6 +76,7 @@ internal interface SessionListener {
     fun route(route: Route?)
     fun track(track: VideoTrack?)
     fun picture(picture: Picture)
+    fun displays(catalog: DisplayCatalog?)
     fun patch(bitmap: Bitmap)
     fun detail(tile: DetailTile)
     fun readingStrip(tile: DetailTile?)
@@ -114,6 +116,9 @@ internal class Session(
     private var switched = 0L
     private var current: Picture? = null
     private var inputSerial = 0
+    private var displayCatalog: DisplayCatalog? = null
+    private var lastDisplay: String? = null
+    private var lastDisplayRevision: Int? = null
     private var working: Bitmap? = null
     private var overviewId = 0
     private var baseId = 0
@@ -176,7 +181,7 @@ internal class Session(
         val path = active?.takeIf { it.viable() } ?: return false
         val picture = current
         val revision = picture?.inputRevision ?: 0
-        if (event != "release" && revision == 0 || event == "text" && picture?.textInput != true) return false
+        if ((event != "release" && revision == 0) || (event == "text" && picture?.textInput != true)) return false
         val move = event == "move"
         val sent = path.send(if (move) "fast" else "control", fields.put("type", "input")
             .put("event", event).put("revision", revision).put("serial", ++inputSerial),
@@ -185,6 +190,15 @@ internal class Session(
         // must relinquish the lease instead of silently leaving input held.
         if (!move && !sent) path.reset()
         return sent
+    }
+
+    fun selectDisplay(id: String) {
+        if (!host.canControl) return
+        val catalog = displayCatalog ?: return
+        val path = active?.takeIf { it.viable() } ?: return
+        if (catalog.canSelect && id != catalog.selected && catalog.choices.any { it.id == id }) {
+            path.send("control", message("select_display").put("id", id))
+        }
     }
 
     fun focus(viewport: Viewport, settled: Boolean = false) {
@@ -303,6 +317,9 @@ internal class Session(
         // The host expires an unreachable lease without queuing a control message on the old path.
         active?.takeIf { it.viable() }?.send("control", message("deactivate"))
         active = path
+        displayCatalog = null
+        lastDisplayRevision = null
+        listener.displays(null)
         activated = false
         sentViewport = -1
         compactFocus = false
@@ -358,6 +375,10 @@ internal class Session(
                 clearDetail(keepDisplayed = true)
                 listener.warning("Waiting for the host display…")
             }
+            "displays" -> if (path == active) {
+                displayCatalog = DisplayCatalog.parse(data)
+                listener.displays(displayCatalog)
+            }
             "status" -> if (path == active) {
                 tileCache = data.optBoolean("tile_cache", false)
                 pipeline = data.optBoolean("detail_pipeline", false)
@@ -366,13 +387,25 @@ internal class Session(
                 val width = data.getInt("width")
                 val height = data.getInt("height")
                 val generation = data.getInt("generation")
+                val display = data.optString("display").takeUnless { data.isNull("display") }
+                val displayRevision = data.optInt("revision").takeIf { display != null }
+                val sourceChanged = lastDisplay != null && display != null && (lastDisplay != display ||
+                    lastDisplayRevision != null && lastDisplayRevision != displayRevision)
+                lastDisplay = display
+                lastDisplayRevision = displayRevision
+                if (sourceChanged) {
+                    focusUpdate?.cancel()
+                    focusUpdate = null
+                    lastViewport = null
+                    sentViewport = -1
+                }
                 if (generation != current?.generation) {
                     working = null
                     overviewId = 0
                     baseId = 0
                     cursorSequence = -1
                     patchIds.clear()
-                    clearDetail(keepDisplayed = true)
+                    clearDetail(keepDisplayed = !sourceChanged)
                 }
                 val (x, y) = if (newCursor(data)) {
                     val pointer = data.optJSONArray("cursor")
@@ -380,7 +413,7 @@ internal class Session(
                 } else current?.let { it.pointerX to it.pointerY } ?: (null to null)
                 val picture = Picture(data.getString("mode"), generation, width, height, x, y,
                     data.optInt("source_width", width), data.optInt("source_height", height),
-                    inputRevision = data.optInt("revision"), textInput = data.optBoolean("text_input"))
+                    inputRevision = data.optInt("revision"), textInput = data.optBoolean("text_input"), display = display)
                 current = picture
                 listener.picture(picture)
             }

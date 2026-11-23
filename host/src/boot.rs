@@ -736,6 +736,8 @@ struct CaptureRequest {
 struct DisplayReply {
     displays: Vec<Display>,
     image: Option<ImageInfo>,
+    #[serde(default)]
+    requested: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -790,16 +792,18 @@ pub fn run_console_helper() -> Result<()> {
 }
 
 fn serve_frames(pipe: &mut File, screen: &Screen) -> Result<()> {
+    let mut incoming = None;
     loop {
         let next: CaptureRequest = read_message(pipe)?;
-        screen.selected.store(next.display, Ordering::Release);
+        if incoming != Some(next.display) {
+            screen.selected.store(next.display, Ordering::Release);
+            incoming = Some(next.display);
+        }
         screen
             .viewers
             .store(usize::from(next.on), Ordering::Relaxed);
         let frame = screen
-            .frames
-            .borrow()
-            .clone()
+            .current()
             .filter(|frame| next.on && frame.captured.elapsed().as_millis() < 500);
         let reused = frame.as_ref().is_some_and(|f| {
             f.damage
@@ -810,6 +814,7 @@ fn serve_frames(pipe: &mut File, screen: &Screen) -> Result<()> {
             pipe,
             &DisplayReply {
                 displays: screen.displays.borrow().clone(),
+                requested: Some(screen.selected.load(Ordering::Acquire)),
                 image: frame.as_ref().map(|frame| ImageInfo {
                     reused,
                     damage: frame.damage.clone(),
@@ -841,7 +846,7 @@ fn serve_input(screen: Arc<Screen>) {
             on_active_desktop(|| match message {
                 InputDelivery::Release => held.release(),
                 InputDelivery::Apply { event, display } => {
-                    if screen.frames.borrow().as_ref().is_some_and(|frame| {
+                    if screen.current().is_some_and(|frame| {
                         frame.geometry == display
                             && frame.captured.elapsed() < Duration::from_secs(1)
                     }) {
@@ -882,6 +887,7 @@ pub(crate) fn receive_frames(
                 let mut previous: Option<Arc<Frame>> = None;
                 while !stop.load(Ordering::Acquire) {
                     let active = viewers.load(Ordering::Relaxed) > 0;
+                    let requested = selected.load(Ordering::Acquire);
                     write_message(
                         &mut pipe,
                         &CaptureRequest {
@@ -889,11 +895,19 @@ pub(crate) fn receive_frames(
                                 .as_ref()
                                 .and_then(|f| f.damage.as_ref().map(|d| (f.geometry, d.serial))),
                             on: active,
-                            display: selected.load(Ordering::Acquire),
+                            display: requested,
                         },
                     )?;
                     let data: DisplayReply = read_message(&mut pipe)?;
-                    displays.send_replace(data.displays);
+                    if let Some(fallback) = data.requested {
+                        let _ = selected.compare_exchange(
+                            requested,
+                            fallback,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    crate::screen::publish_displays(&displays, data.displays);
                     if let Some(info) = data.image {
                         let (width, height) = (info.display.width, info.display.height);
                         ensure!(
@@ -943,6 +957,7 @@ pub(crate) fn receive_frames(
             let _ = read();
         }
         frames.send_replace(None);
+        crate::screen::publish_displays(&displays, Vec::new());
         thread::sleep(Duration::from_millis(260));
     }
 }

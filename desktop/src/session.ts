@@ -4,12 +4,17 @@ export type Status = {
   type: "status"; mode: "video" | "patches"; generation: number;
   revision: number; width: number; height: number; bitrate: number; rtt: number;
   cursor: [number, number] | null;
+  display?: string;
 };
+
+export type DisplayChoice = { id: string; label: string; primary?: boolean };
+export type DisplayCatalog = { displays: DisplayChoice[]; selected: string | null; can_select: boolean };
 
 export type SessionEvents = {
   route(peer: Route | null): void;
   track(stream: MediaStream): void;
   status(info: Status): void;
+  displays(catalog: DisplayCatalog | null): void;
   cursor(generation: number, position: Status["cursor"]): void;
   patch(data: ArrayBuffer, ack: (id: number) => void): void;
   warning(message: string): void;
@@ -33,6 +38,7 @@ export class RemoteSession {
   private focus = { x: 0.5, y: 0.5, pinned: false };
   private inputSerial = 0;
   private revision = 0;
+  private displayCatalog: DisplayCatalog | null = null;
 
   constructor(private host: Remote, private events: SessionEvents) {
     this.paths = host.routes.map(route => new Path(host, route, this));
@@ -56,6 +62,13 @@ export class RemoteSession {
     });
   }
 
+  selectDisplay(id: string): void {
+    if (this.host.role === "control" && this.active?.viable && this.displayCatalog?.can_select
+      && this.displayCatalog.displays.some(display => display.id === id)) {
+      this.active.send("control", { type: "select_display", id });
+    }
+  }
+
   setFocus(x: number, y: number, pinned: boolean): void {
     this.focus = { x, y, pinned };
     this.active?.send("control", { type: "focus", ...this.focus });
@@ -71,6 +84,9 @@ export class RemoteSession {
         if (path.measureBandwidth(value.id, value.part, value.padding?.length ?? 0)) {
           path.feedback(path === this.active ? this.events.age() : 0);
         }
+      } else if (path === this.active && value.type === "displays" && Array.isArray(value.displays)) {
+        this.displayCatalog = value as DisplayCatalog;
+        this.events.displays(this.displayCatalog);
       } else if (path === this.active && value.type === "status") {
         this.revision = value.revision;
         this.events.status(value as Status);
@@ -127,6 +143,8 @@ export class RemoteSession {
     if (this.active?.viable) this.active.send("control", { type: "deactivate" });
     this.active = path;
     this.revision = 0;
+    this.displayCatalog = null;
+    this.events.displays(null);
     this.wins = 0;
     this.winner = null;
     this.lastSwitch = performance.now();

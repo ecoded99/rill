@@ -95,6 +95,13 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
                         DropdownMenuItem(text = { Text("Remote keyboard") }, onClick = { menu = false; keyboard() })
                         HorizontalDivider()
                     }
+                    model.displayCatalog?.takeIf { it.choices.isNotEmpty() }?.let { catalog ->
+                        DisplayPicker(catalog) { id ->
+                            menu = false
+                            model.selectDisplay(id)
+                        }
+                        HorizontalDivider()
+                    }
                     DropdownMenuItem(text = { Text("Disconnect") }, onClick = { menu = false; model.disconnect() })
                 }
             }

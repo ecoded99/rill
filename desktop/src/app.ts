@@ -6,11 +6,12 @@ import "@fontsource/inter/600.css";
 import "@fontsource/inter/700.css";
 import "./style.css";
 import { forgetIdentity, pair, readInvite, type Remote, type Role, type Route } from "./protocol";
-import { RemoteSession, type Status } from "./session";
+import { RemoteSession, type DisplayCatalog, type DisplayChoice, type Status } from "./session";
 
 type HostStatus = {
   name: string; endpoints: Route[]; viewers: number; relay_online: boolean; direct_online: boolean; starts_at_boot: boolean;
-  displays: { id: string; label: string }[];
+  displays: DisplayChoice[];
+  selected_display?: string | null;
   devices: { id: string; label: string; role: Role }[];
 };
 type HostConfig = { label: string; tailnet: string | null; port: number; relay: { base: string; token: string } | null };
@@ -28,6 +29,7 @@ const peers: Remote[] = JSON.parse(localStorage.getItem("rill-devices") ?? "[]")
 const save = () => localStorage.setItem("rill-devices", JSON.stringify(peers));
 const pairDialog = byId<HTMLDialogElement>("pair-dialog");
 const display = byId<HTMLSelectElement>("display");
+const viewerDisplay = byId<HTMLSelectElement>("viewer-display");
 const surface = byId("surface");
 const waiting = byId("waiting");
 const video = byId<HTMLVideoElement>("remote-video");
@@ -38,6 +40,9 @@ let activeRemote: Remote | null = null;
 let inviteCode = "";
 let session: RemoteSession | null = null;
 let status: Status | null = null;
+let displayedSource: string | undefined;
+let displayedRevision: number | undefined;
+let displayCatalog: DisplayCatalog | null = null;
 let route: Route | null = null;
 let currentPicture = 0;
 let overviewId = 0;
@@ -168,6 +173,33 @@ function drawCursor(position: Status["cursor"]): void {
   }
 }
 
+function displayOptions(select: HTMLSelectElement, choices: DisplayChoice[], selected: string | null): void {
+  const options = choices.map(item => new Option(item.primary ? item.label + " (primary)" : item.label, item.id));
+  if (choices.length && !choices.some(item => item.id === selected)) {
+    const pending = new Option("Waiting for display", "");
+    pending.disabled = true;
+    options.unshift(pending);
+  }
+  const unchanged = select.options.length === options.length && options.every((option, index) =>
+    option.value === select.options[index].value && option.text === select.options[index].text);
+  if (!unchanged) select.replaceChildren(...options);
+  select.value = selected ?? "";
+}
+
+function renderViewerDisplays(catalog: DisplayCatalog | null): void {
+  displayCatalog = catalog;
+  const choices = catalog?.displays ?? [];
+  show("viewer-display-field", choices.length > 0);
+  viewerDisplay.disabled = !catalog?.can_select || activeRemote?.role !== "control" || choices.length <= 1;
+  displayOptions(viewerDisplay, choices, catalog?.selected ?? null);
+}
+
+viewerDisplay.onchange = () => {
+  const requested = viewerDisplay.value;
+  if (requested !== displayCatalog?.selected) session?.selectDisplay(requested);
+  viewerDisplay.value = displayCatalog?.selected ?? "";
+};
+
 function connectTo(peer: Remote): void {
   disconnect();
   changeTab(false);
@@ -181,6 +213,7 @@ function connectTo(peer: Remote): void {
     route: next => {
       route = next;
       status = null;
+      displayedRevision = undefined;
       resetPicture();
       lastDiagnostics = "";
       text("route", next ? routeName(next) : "");
@@ -190,7 +223,19 @@ function connectTo(peer: Remote): void {
       video.srcObject = stream;
       void video.play().catch(() => {});
     },
+    displays: renderViewerDisplays,
     status: next => {
+      if (displayedSource && next.display) {
+        if (displayedSource !== next.display) {
+          fit();
+          show("surface", false);
+        } else if (displayedRevision !== undefined && displayedRevision !== next.revision) {
+          session?.setFocus(focus.x, focus.y, pinEnabled || zoom > 1);
+          show("surface", false);
+        }
+      }
+      displayedSource = next.display;
+      displayedRevision = next.revision;
       if (next.generation !== status?.generation || next.mode !== status?.mode) {
         resetPicture();
         if (waiting.hidden) showWarning("Waiting for a fresh image…");
@@ -234,6 +279,9 @@ function disconnect(): void {
   session = null;
   activeRemote = null;
   status = null;
+  displayedSource = undefined;
+  displayedRevision = undefined;
+  renderViewerDisplays(null);
   route = null;
   video.srcObject = null;
   video.hidden = false;
@@ -431,10 +479,11 @@ async function refreshHost(): Promise<void> {
     inviteCode = "";
     show("invitation", false);
   }
-  const lastDisplay = display.value;
-  display.replaceChildren(...(activeHost?.displays ?? []).map(item => new Option(item.label, item.id)));
-  if ([...display.options].some(option => option.value === lastDisplay)) display.value = lastDisplay;
-  display.disabled = !running || display.options.length === 0;
+  const choices = activeHost?.displays ?? [];
+  const previousValue = choices.some(item => item.id === display.value) ? display.value : choices[0]?.id;
+  const selected = activeHost?.selected_display === undefined ? previousValue : activeHost.selected_display;
+  displayOptions(display, choices, selected ?? null);
+  display.disabled = !running || choices.length === 0;
   const endpoints = activeHost?.endpoints ?? [];
   const channels: string[] = endpoints.map(item => item.kind === "kamatera"
     ? (activeHost?.relay_online ? "Kamatera ready" : "Kamatera connecting")
@@ -480,7 +529,16 @@ button("host-toggle").onclick = async () => {
   } catch (error) { text("host-error", asError(error)); }
   finally { control.disabled = false; }
 };
-display.onchange = () => invoke("select_display", { id: display.value }).catch(error => text("host-error", asError(error)));
+display.onchange = async () => {
+  text("host-error", "");
+  try { await invoke("select_display", { id: display.value }); }
+  catch (error) {
+    display.value = activeHost?.selected_display ?? "";
+    text("host-error", asError(error));
+  }
+  try { await refreshHost(); }
+  catch (error) { text("host-error", asError(error)); }
+};
 
 async function createInvite(role: Role): Promise<void> {
   text("host-error", "");

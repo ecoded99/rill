@@ -68,6 +68,10 @@ p { line-height: 1.55; }
 .session-bar, .session-tools { display: flex; align-items: center; justify-content: space-between; min-height: 38px; gap: 12px; padding: 0 2px; }
 .session-bar .small { margin-top: 4px; }
 .tools { display: flex; gap: 7px; flex-wrap: wrap; }
+.session-tools { flex-wrap: wrap; gap: 8px 16px; }
+.session-options { display: flex; gap: 8px 14px; flex-wrap: wrap; align-items: center; }
+.session-options label { display: flex; gap: 8px; align-items: center; font-size: 13px; }
+#viewer-display { min-height: 39px; max-width: min(190px, 42vw); }
 .surface { position: relative; width: 100%; cursor: default; background: #0a1112; touch-action: none; }
 .surface.pick { cursor: crosshair; }
 .surface video, .surface canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; }

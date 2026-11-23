@@ -64,7 +64,10 @@ impl HeldInput {
         match action {
             Input::Move { x, y } => native::position(display, x, y),
             Input::Button { x, y, button, down } if button < 3 => {
-                if native::position_valid(display, x, y) && native::button(button, down) {
+                let positioned = native::position_valid(display, x, y);
+                if (positioned || !down && self.buttons.contains(&button))
+                    && native::button(button, down)
+                {
                     if down {
                         self.buttons.insert(button);
                     } else {
@@ -117,12 +120,16 @@ impl Drop for HeldInput {
 mod native {
     use super::Geometry;
     use std::mem::size_of;
-    use windows::Win32::UI::{
-        HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
-        Input::KeyboardAndMouse::*,
-        WindowsAndMessaging::{
-            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN,
+    use windows::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN,
+            },
         },
     };
 
@@ -131,27 +138,30 @@ mod native {
     }
 
     pub fn position_valid(display: Geometry, x: f32, y: f32) -> bool {
-        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+        let Some((x, y)) = display.point(x, y) else {
             return false;
-        }
-        let (left, top, width, height) = unsafe {
+        };
+        let (left, top, width, height, on_monitor) = unsafe {
             let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let bounds = (
                 GetSystemMetrics(SM_XVIRTUALSCREEN),
                 GetSystemMetrics(SM_YVIRTUALSCREEN),
                 GetSystemMetrics(SM_CXVIRTUALSCREEN),
                 GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL)
+                    .0
+                    .is_null(),
             );
             if !previous.0.is_null() {
                 SetThreadDpiAwarenessContext(previous);
             }
             bounds
         };
-        if width <= 1 || height <= 1 {
+        if !on_monitor || width <= 1 || height <= 1 {
             return false;
         }
-        let display_x = display.left - left + (x * (display.width - 1) as f32).round() as i32;
-        let display_y = display.top - top + (y * (display.height - 1) as f32).round() as i32;
+        let display_x = x - left;
+        let display_y = y - top;
         let absolute_x =
             (i64::from(display_x) * 65_535 / i64::from(width - 1)).clamp(0, 65_535) as i32;
         let absolute_y =

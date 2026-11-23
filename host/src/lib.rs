@@ -75,6 +75,8 @@ pub struct HostStatus {
     pub endpoints: Vec<Route>,
     pub devices: Vec<Device>,
     pub displays: Vec<Display>,
+    #[serde(default)]
+    pub selected_display: Option<String>,
     pub viewers: usize,
     pub relay_online: bool,
     pub direct_online: bool,
@@ -199,11 +201,13 @@ impl Host {
     }
 
     pub fn status(&self) -> HostStatus {
+        let displays = self.screen.displays.borrow().clone();
         HostStatus {
             name: self.config.label.clone(),
             endpoints: self.routes.clone(),
             devices: self.access.lock().unwrap().devices(),
-            displays: self.screen.displays.borrow().clone(),
+            selected_display: self.screen.selection(&displays),
+            displays,
             viewers: self.screen.viewers.load(Ordering::Relaxed),
             relay_online: self.relay_online.load(Ordering::Relaxed),
             direct_online: self.direct_online.load(Ordering::Relaxed),
@@ -220,16 +224,7 @@ impl Host {
     }
 
     pub fn select(&self, id: &str) -> Result<()> {
-        ensure!(
-            self.screen
-                .displays
-                .borrow()
-                .iter()
-                .any(|display| display.id == id),
-            "display unavailable"
-        );
-        self.screen.selected.store(id.parse()?, Ordering::Release);
-        Ok(())
+        self.screen.select(id).map(|_| ())
     }
 
     pub fn revoke(&self, id: &str) -> Result<()> {

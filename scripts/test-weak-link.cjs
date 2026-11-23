@@ -1,20 +1,22 @@
+const assert = require("node:assert/strict");
 const dgram = require("node:dgram");
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
-const { mkdirSync, mkdtempSync, writeFileSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, unlinkSync, writeFileSync } = require("node:fs");
 const { join, resolve } = require("node:path");
-const { networkInterfaces } = require("node:os");
+const { networkInterfaces, tmpdir } = require("node:os");
 const { setTimeout: pause } = require("node:timers/promises");
 const workspace = resolve(__dirname, "..");
 const { chromium } = require(require.resolve("playwright", { paths: [join(workspace, "desktop")] }));
 
 const suite = process.argv[2] ?? "network";
-if (!["network", "freshness", "permissions", "startup", "startup-control"].includes(suite)) {
-  throw Error("Choose network, freshness, permissions, startup, or startup-control.");
+if (!["network", "freshness", "permissions", "startup", "startup-control", "multi-monitor", "multi-monitor-view"].includes(suite)) {
+  throw Error("Choose network, freshness, permissions, startup, startup-control, multi-monitor, or multi-monitor-view.");
 }
 const startup = suite === "startup" || suite === "startup-control";
 const direct = suite !== "network" && !startup;
-const viewOnly = suite === "permissions";
+const monitors = suite === "multi-monitor" || suite === "multi-monitor-view";
+const viewOnly = suite === "permissions" || suite === "multi-monitor-view";
 const interfaces = Object.values(networkInterfaces()).flat()
   .filter(nic => nic?.family === "IPv4" && !nic.internal && !nic.address.startsWith("169.254."));
 const address = process.env.RILL_TEST_IP
@@ -79,10 +81,16 @@ function forward(input, output, target, source, downstream = false) {
 function startHost(invite, extra = [], fixture) {
   const build = process.env.CARGO_TARGET_DIR ?? join(workspace, "target");
   const exe = process.env.RILL_TEST_HOST_EXE ?? join(build, "release", "rill-host.exe");
-  const runs = join(workspace, ".rill-test");
+  const runs = monitors ? tmpdir() : join(workspace, ".rill-test");
   mkdirSync(runs, { recursive: true });
   const state = mkdtempSync(join(runs, "network-"));
   const env = { ...process.env };
+  const topology = monitors ? join(state, "second-monitor") : undefined;
+  if (topology) {
+    delete env.RILL_SYNTHETIC_FRAME;
+    env.RILL_SYNTHETIC_MONITORS = topology;
+    writeFileSync(topology, "");
+  }
   if (fixture) {
     env.RILL_SYNTHETIC_FRAME = join(state, "stripes.webp");
     writeFileSync(env.RILL_SYNTHETIC_FRAME, Buffer.from(fixture.split(",")[1], "base64"));
@@ -96,7 +104,7 @@ function startHost(invite, extra = [], fixture) {
     host.once("error", fail);
     host.once("exit", code => fail(Error("Test host exited with code " + code)));
   });
-  return { host, code };
+  return { host, code, topology };
 }
 
 function patchMode(page, limit = 30_000, maxRate) {
@@ -229,6 +237,110 @@ function recordFirstPicture() {
   observer.observe(waiting, { attributes: true, attributeFilter: ["hidden"] });
 }
 
+async function monitorPicture(page, id) {
+  await page.waitForFunction(source => {
+    const canvas = document.getElementById("patch-canvas");
+    return window.rillLabStatus?.display === source
+      && !canvas.hidden && !document.getElementById("surface").hidden
+      && document.getElementById("waiting").hidden;
+  }, id, { timeout: 12_000 });
+  return page.evaluate(() => window.rillLabStatus);
+}
+
+async function monitorCases(page, topology) {
+  const picker = page.locator("#viewer-display");
+  const initial = await monitorPicture(page, "0");
+  const catalog = await page.evaluate(() => window.rillLabDisplays);
+  assert.equal(await picker.inputValue(), "0");
+  assert.deepEqual(catalog.displays.map(({ id, left, top, width, height, primary }) =>
+    [id, left, top, width, height, primary]), [
+    ["0", 0, 0, 640, 360, true],
+    ["1", -320, 70, 320, 290, false],
+    ["all", -320, 0, 960, 360, false],
+  ]);
+  assert.equal(catalog.can_select, !viewOnly);
+  assert.equal(await picker.isDisabled(), viewOnly);
+
+  async function rawSelect(channel, id) {
+    await page.evaluate(({ label, id }) => {
+      window.rillLabChannels[label].send(JSON.stringify({ type: "select_display", id }));
+    }, { label: channel, id });
+    await pause(850);
+    assert.equal((await monitorPicture(page, "0")).revision, initial.revision);
+  }
+  if (viewOnly) {
+    await rawSelect("control", "all");
+    console.log("View-only display selection denied by host");
+    return;
+  }
+  await rawSelect("fast", "all");
+  await rawSelect("control", "missing");
+
+  await page.evaluate(() => { window.rillLabOldPatch = window.rillLabPatch; });
+  await picker.selectOption("1");
+  const second = await monitorPicture(page, "1");
+  assert.notEqual(second.revision, initial.revision);
+  assert.notEqual(second.generation, initial.generation);
+  assert.equal(second.source_width, 320);
+  assert.equal(second.source_height, 290);
+
+  async function pixel(x, y) {
+    return page.evaluate(([x, y]) => {
+      const canvas = document.getElementById("patch-canvas");
+      return Array.from(canvas.getContext("2d").getImageData(
+        Math.floor(x * canvas.width), Math.floor(y * canvas.height), 1, 1).data);
+    }, [x, y]);
+  }
+
+  const blue = await pixel(.2, .3);
+  assert.ok(blue[2] > 170 && blue[0] < 80);
+  await page.evaluate(() => window.rillLabChannels.pixels.dispatchEvent(
+    new MessageEvent("message", { data: window.rillLabOldPatch })));
+  await pause(200);
+  assert.deepEqual(await pixel(.2, .3), blue, "a queued patch from the old source was painted");
+
+  await picker.selectOption("all");
+  const all = await monitorPicture(page, "all");
+  assert.notEqual(all.revision, second.revision);
+  assert.equal(all.source_width, 960);
+  assert.equal(all.source_height, 360);
+  assert.ok((await pixel(.15, .08)).slice(0, 3).every(channel => channel < 10), "composite hole is not black");
+  assert.ok((await pixel(.15, .6))[2] > 170, "secondary monitor is absent from composite");
+
+  const point = { x: (320 + 372) / 960, y: 52 / 360 };
+  const before = await pixel(point.x, point.y);
+  assert.ok(before[0] > before[1]);
+  await page.evaluate(({ revision, point }) => {
+    const send = (serial, down) => window.rillLabChannels.control.send(JSON.stringify({
+      type: "input", revision, serial, event: "button", button: 0, down, ...point,
+    }));
+    send(90, true);
+    send(91, false);
+  }, { revision: second.revision, point });
+  await pause(850);
+  assert.deepEqual(await pixel(point.x, point.y), before, "the previous display revision accepted input");
+  const box = await page.locator("#surface").boundingBox();
+  await page.mouse.click(box.x + box.width * point.x, box.y + box.height * point.y);
+  await page.waitForFunction(({ x, y }) => {
+    const canvas = document.getElementById("patch-canvas");
+    const [red, green] = canvas.getContext("2d").getImageData(
+      Math.floor(x * canvas.width), Math.floor(y * canvas.height), 1, 1).data;
+    return green > red;
+  }, point, { timeout: 8000 });
+
+  await picker.selectOption("1");
+  await monitorPicture(page, "1");
+  unlinkSync(topology);
+  const fallback = await monitorPicture(page, "0");
+  assert.notEqual(fallback.revision, all.revision);
+  assert.equal(await picker.inputValue(), "0");
+  assert.equal(await picker.locator("option").count(), 1);
+  writeFileSync(topology, "");
+  await page.waitForFunction(() => document.getElementById("viewer-display").options.length === 3);
+  assert.equal(await picker.inputValue(), "0");
+  console.log("Monitor switching, composite gaps, revision fencing, and hotplug fallback passed");
+}
+
 async function main() {
   const toHost = await boundSocket();
   const toViewer = await boundSocket();
@@ -244,6 +356,19 @@ async function main() {
       args: ["--disable-features=WebRtcHideLocalIpsWithMdns"],
     });
     const page = await browser.newPage();
+    const requestFailures = [];
+    page.on("console", message => {
+      if (message.type() === "error") requestFailures.push(message.text().replace(/\/v1\/host\/[-_A-Za-z0-9]+/g, "/v1/host/<id>"));
+    });
+    page.on("requestfailed", request => requestFailures.push({
+      method: request.method(), port: new URL(request.url()).port,
+      reason: request.failure()?.errorText,
+    }));
+    page.on("response", response => {
+      if (response.status() >= 400 && response.url().includes("/v1/host/")) {
+        requestFailures.push({ method: response.request().method(), status: response.status() });
+      }
+    });
     const fixture = startup ? await page.evaluate(stripeFixture) : undefined;
     local = startHost(viewOnly || suite === "startup" ? "--view-invite" : "--control-invite",
       direct ? ["--cap-kbps", "128"] : [], fixture);
@@ -252,7 +377,7 @@ async function main() {
       if (side === "host") hostTarget = real;
       if (side === "viewer") viewerTarget = real;
     });
-    await page.addInitScript(({ ip, hostPort, viewerPort, direct, startup }) => {
+    await page.addInitScript(({ ip, hostPort, viewerPort, direct, startup, monitors }) => {
       const Rtc = window.RTCPeerConnection;
       window.rillLabPeers = [];
       window.rillLabChannels = {};
@@ -279,6 +404,16 @@ async function main() {
           this.addEventListener("datachannel", event => {
             const channel = event.channel;
             window.rillLabChannels[channel.label] = channel;
+            if (monitors && channel.label === "control") {
+              channel.addEventListener("message", ({ data }) => {
+                const packet = JSON.parse(data);
+                if (packet.type === "status") window.rillLabStatus = packet;
+                if (packet.type === "displays") window.rillLabDisplays = packet;
+              });
+            }
+            if (monitors && channel.label === "pixels") {
+              channel.addEventListener("message", event => { window.rillLabPatch = event.data; });
+            }
             if (startup && channel.label === "control") {
               const send = channel.send.bind(channel);
               channel.send = data => {
@@ -299,7 +434,7 @@ async function main() {
           return { type: description.type, sdp: rewrite(description.sdp, "viewer") };
         }
       };
-    }, { ip: address, hostPort: toHost.address().port, viewerPort: toViewer.address().port, direct, startup });
+    }, { ip: address, hostPort: toHost.address().port, viewerPort: toViewer.address().port, direct, startup, monitors });
     await page.goto("http://127.0.0.1:" + ports.web);
     if (startup) await page.evaluate(recordFirstPicture);
     await page.locator("#empty-pair").click();
@@ -331,7 +466,10 @@ async function main() {
     const throughShim = observed.pairs.some(pair => pair.port === toHost.address().port);
     console.log(JSON.stringify({ attached: !!attached, throughShim, ...observed, datagrams: measurements,
       hostPort: hostTarget?.port, viewerPort: viewerTarget?.port }));
-    if (!attached || (!direct && !throughShim)) throw Error("The viewer did not establish the requested media path");
+    if (!attached || (!direct && !throughShim)) {
+      console.error(JSON.stringify({ requestFailures }));
+      throw Error("The viewer did not establish the requested media path");
+    }
     if (startup) {
       await page.waitForFunction(() => window.rillLabFirstPicture, undefined, { timeout: 5000 });
       const first = await page.evaluate(() => window.rillLabFirstPicture);
@@ -344,6 +482,10 @@ async function main() {
       Object.assign(shape, { bps: 128_000, delay: 150, loss: 0.02 });
       await patchMode(page, 12_000, 175);
       console.log(JSON.stringify({ downshiftToPatchesMs: Math.round(performance.now() - changedAt) }));
+      return;
+    }
+    if (monitors) {
+      await monitorCases(page, local.topology);
       return;
     }
     if (viewOnly) {

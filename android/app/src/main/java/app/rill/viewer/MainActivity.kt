@@ -126,6 +126,8 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         private set
     var picture by mutableStateOf<Picture?>(null)
         private set
+    var displayCatalog by mutableStateOf<DisplayCatalog?>(null)
+        private set
     var bitmap by mutableStateOf<Bitmap?>(null)
         private set
     var showBitmap by mutableStateOf(false)
@@ -196,6 +198,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         host = null
         track = null
         picture = null
+        displayCatalog = null
         bitmap = null
         clearDetail()
         path = null
@@ -207,6 +210,13 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
     }
 
     fun focus(viewport: Viewport, settled: Boolean = false) = session?.focus(viewport, settled)
+
+    fun selectDisplay(id: String) {
+        remoteInput.release()
+        session?.selectDisplay(id)
+    }
+
+    override fun displays(catalog: DisplayCatalog?) { displayCatalog = catalog }
 
     fun videoDisplayed(source: VideoTrack?) {
         if (source !== track || !displayReady || picture?.mode != "video" || path == null) return
@@ -230,7 +240,13 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
     override fun picture(picture: Picture) {
         val previous = this.picture
         if (previous != null && previous.inputRevision != picture.inputRevision) remoteInput.release()
-        if (previous != null && (picture.sourceWidth != previous.sourceWidth || picture.sourceHeight != previous.sourceHeight)) {
+        val sourceChanged = previous?.display != null && picture.display != null &&
+            (previous.display != picture.display || previous.inputRevision != picture.inputRevision)
+        if (sourceChanged) {
+            bitmap = null
+            showBitmap = false
+        }
+        if (sourceChanged || previous != null && (picture.sourceWidth != previous.sourceWidth || picture.sourceHeight != previous.sourceHeight)) {
             clearDetail()
         }
         if (picture.generation != this.picture?.generation || picture.mode != this.picture?.mode) {
@@ -340,7 +356,10 @@ private fun Viewer(model: ViewerModel) {
                 requestedZoom = next
             }
         }
-        LaunchedEffect(model, viewport) {
+        LaunchedEffect(picture?.display) {
+            if (picture?.display != null) reset(false)
+        }
+        LaunchedEffect(model, viewport, picture?.display, picture?.inputRevision) {
             snapshotFlow { viewport.value }.collect { model.focus(it) }
         }
         Box(Modifier.fillMaxSize().padding(top = if (topBar) dockHeight else 0.dp,

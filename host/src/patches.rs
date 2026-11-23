@@ -318,8 +318,15 @@ impl Patches {
             .as_ref()
             .is_some_and(|base| crate::movement::hinted(&base.frame, frame))
     }
-    pub fn reset(&mut self) {
+    pub fn overview_acked(&self) -> bool {
+        self.overview
+    }
+
+    pub fn reset(&mut self, source_changed: bool) {
         self.overview = false;
+        if source_changed {
+            self.preview = None;
+        }
         self.baseline.clear();
         self.displayed.clear();
         self.pending.clear();
@@ -1728,6 +1735,7 @@ mod tests {
                     width,
                     height,
                     revision: 1,
+                    source: crate::screen::AUTO_DISPLAY,
                 },
                 pixels: pixels.into(),
                 damage: None,
@@ -2342,6 +2350,7 @@ mod tests {
                 width: 320,
                 height: 160,
                 revision: 1,
+                source: crate::screen::AUTO_DISPLAY,
             },
             pixels: RgbImage::from_pixel(320, 160, Rgb([22, 182, 130])).into(),
             damage: None,
@@ -2380,6 +2389,7 @@ mod tests {
                 width: 240,
                 height: 160,
                 revision: 1,
+                source: crate::screen::AUTO_DISPLAY,
             },
             pixels: RgbImage::new(240, 160).into(),
             damage: None,
@@ -2435,6 +2445,7 @@ mod tests {
                 width: 512,
                 height: 256,
                 revision: 1,
+                source: crate::screen::AUTO_DISPLAY,
             },
             pixels: RgbImage::from_pixel(512, 256, Rgb([245, 220, 215])).into(),
             damage: None,
@@ -2511,6 +2522,7 @@ mod tests {
                     width: 2048,
                     height: 256,
                     revision: 1,
+                    source: crate::screen::AUTO_DISPLAY,
                 },
                 pixels: pixels.into(),
                 damage: None,
@@ -2633,6 +2645,7 @@ mod tests {
                 width,
                 height,
                 revision: 1,
+                source: crate::screen::AUTO_DISPLAY,
             },
             pixels: RgbImage::new(width, height).into(),
             damage: None,
@@ -2715,6 +2728,7 @@ mod tests {
                     width: 512,
                     height: 256,
                     revision: 1,
+                    source: crate::screen::AUTO_DISPLAY,
                 },
                 pixels: pixels.into(),
                 damage: None,
@@ -2789,6 +2803,7 @@ mod tests {
                     width: 512,
                     height: 256,
                     revision: 1,
+                    source: crate::screen::AUTO_DISPLAY,
                 },
                 pixels: pixels.into(),
                 damage: None,

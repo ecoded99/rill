@@ -132,6 +132,7 @@ enum ClientMessage {
         independent_patches: bool,
     },
     Deactivate,
+    SelectDisplay { id: String },
     Ping {
         id: u32,
         #[serde(default)]
@@ -464,10 +465,8 @@ struct Channels {
     pixels: DataChannel,
 }
 
-fn send(channel: &DataChannel, value: Value) {
-    if channel.buffered_amount() < 4_096 {
-        let _ = channel.send(value.to_string().as_bytes(), false);
-    }
+fn send(channel: &DataChannel, value: Value) -> bool {
+    channel.buffered_amount() < 4_096 && channel.send(value.to_string().as_bytes(), false).is_ok()
 }
 
 #[derive(Default)]
@@ -607,6 +606,7 @@ fn zoom_motion_follows_the_visible_region() {
             width: 96,
             height: 54,
             revision: 1,
+            source: crate::screen::AUTO_DISPLAY,
         },
         pixels: RgbImage::from_fn(96, 54, |x, _| {
             Rgb(if x < 30 { background } else { foreground })
@@ -637,6 +637,7 @@ fn video_encoder_input_fits_both_rendered_axes_and_the_link_profile() {
             top: 0,
             left: 0,
             revision: 1,
+            source: crate::screen::AUTO_DISPLAY,
         },
         pixels: image::RgbImage::new(1920, 1080).into(),
         damage: None,
@@ -711,6 +712,10 @@ async fn run_peer(
     let mut geometry = None::<Geometry>;
     let mut epoch = 0u32;
     let mut input_serial = 0u32;
+    let mut input_revision = 0u32;
+    let mut previous_display = None;
+    let mut await_overview = false;
+    let mut announced_displays = None;
     let mut path_live = false;
     let mut configured = Profile::Patches;
     let mut video_since = None::<Instant>;
@@ -755,6 +760,7 @@ async fn run_peer(
                             // The viewer discards its decode base when it selects a route,
                             // including a previously active peer after a short downlink outage.
                             geometry = None;
+                            announced_displays = None;
                             pinned = None;
                             detail_request = None;
                             viewport_changed = None;
@@ -766,6 +772,13 @@ async fn run_peer(
                     }
                     ClientMessage::Deactivate if channel == Channel::Control => {
                         rill.leases.lock().unwrap().release(&device, &id);
+                    }
+                    ClientMessage::SelectDisplay { id: source } if channel == Channel::Control && device.role == Role::Control => {
+                        let mut leases = rill.leases.lock().unwrap();
+                        if leases.controls(&device, &id) && signal.elapsed() <= Duration::from_millis(2400)
+                            && rill.screen.select(&source).unwrap_or(false) {
+                            leases.held.release();
+                        }
                     }
                     ClientMessage::Ping { id, bytes, bandwidth_probe } if channel == Channel::Fast => {
                         signal = Instant::now();
@@ -835,13 +848,15 @@ async fn run_peer(
                             leases.held.release();
                             continue;
                         }
-                        if let Some(display) = geometry.filter(|display| display.revision == revision) {
+                        if let Some(display) = geometry.filter(|display| input_revision == revision
+                            && (!await_overview || patches.overview_acked())
+                            && rill.screen.current().is_some_and(|frame| frame.geometry == *display && frame.captured.elapsed() < Duration::from_secs(1))) {
                             if reliable || serial > input_serial {
                                 input_serial = input_serial.max(serial);
                                 leases.held.apply(command.clone(), display, rill.synthetic);
                                 leases.last_input = Some(Instant::now());
                                 if let Input::Button { x, y, button: 0, down: true } = command {
-                                    rill.screen.click_test_target(x, y);
+                                    rill.screen.click_test_target(display, x, y);
                                 }
                                 match command {
                                     Input::Button { x, y, down: true, .. } | Input::Scroll { x, y, .. } => {
@@ -850,7 +865,7 @@ async fn run_peer(
                                     }
                                     Input::Key { down: true, .. } | Input::Text { .. } => {
                                         let now = Instant::now();
-                                        if let Some(point) = rill.screen.frames.borrow().as_ref().and_then(|frame| frame.activity) {
+                                        if let Some(point) = rill.screen.current().and_then(|frame| frame.activity) {
                                             last_activity = Some((point, now));
                                         }
                                         next_frame = now;
@@ -895,6 +910,18 @@ async fn run_peer(
                     }
                 }
                 if !active { continue; }
+                {
+                    let displays = rill.screen.displays.borrow();
+                    let selected = rill.screen.selection(&displays);
+                    if announced_displays.as_ref().is_none_or(|(old_displays, old_selected)| {
+                        *old_displays != *displays || *old_selected != selected
+                    }) && send(&channels.control, json!({
+                        "type":"displays", "displays":*displays, "selected":selected,
+                        "can_select": device.role == Role::Control,
+                    })) {
+                        announced_displays = Some((displays.clone(), selected));
+                    }
+                }
                 let buffered = channels.pixels.buffered_amount() as usize;
                 if let Some(deadline) = startup_deadline {
                     if !(feedback.fresh(now) && feedback.measured) && now < deadline { continue; }
@@ -918,18 +945,42 @@ async fn run_peer(
                     profile.back_off(bitrate, feedback.loss.max(video_loss), feedback.rtt.max(feedback.age), buffered);
                     feedback_changed = false;
                 }
-                let captured = rill.screen.frames.borrow().clone();
+                let captured = rill.screen.current();
                 let current = captured.filter(|frame| frame.captured.elapsed() < Duration::from_secs(2));
                 let Some(frame) = current else {
-                    if geometry.take().is_some() {
+                    let interrupted = geometry.take().is_some();
+                    if interrupted && device.role == Role::Control {
                         rill.leases.lock().unwrap().held.release();
                     }
-                    if last_status.is_none_or(|sent: Instant| sent.elapsed() >= Duration::from_secs(1)) {
+                    if interrupted || last_status.is_none_or(|sent: Instant| sent.elapsed() >= Duration::from_secs(1)) {
                         send(&channels.control, json!({"type":"waiting"}));
                         last_status = Some(now);
                     }
                     continue;
                 };
+                let fresh_geometry = geometry != Some(frame.geometry);
+                let source_changed = previous_display.is_some_and(|previous| previous != frame.geometry);
+                if fresh_geometry {
+                    input_revision = input_revision.wrapping_add(1).max(1);
+                    if device.role == Role::Control {
+                        rill.leases.lock().unwrap().held.release();
+                    }
+                    if source_changed {
+                        // A video frame has no source revision. First require receipt
+                        // of a patch overview carrying the new source generation.
+                        await_overview = true;
+                        fast_fit_since = None;
+                        pinned = None;
+                        detail_request = None;
+                        viewport_changed = None;
+                        settled_viewport = None;
+                        last_activity = None;
+                        motion = ScreenMotion::default();
+                    }
+                    previous_display = Some(frame.geometry);
+                } else if await_overview && patches.overview_acked() {
+                    await_overview = false;
+                }
                 let quick_updates = device.role == Role::View && patch_window > 1;
                 if cursor_sample != frame.cursor {
                     cursor_sample = frame.cursor;
@@ -940,7 +991,7 @@ async fn run_peer(
                 let copying = moving && detail_request.is_some_and(|r| r.pipeline && r.cache) && patches.move_hinted(&frame);
                 let fast_fit = quick_updates && profile.current >= Profile::Balanced
                     && pinned.is_none() && !detail_request.is_some_and(|view| view.zoomed);
-                let unzoomed_video = if fast_fit {
+                let unzoomed_video = if fast_fit && !await_overview {
                     let since = *fast_fit_since.get_or_insert(now);
                     let can_refine = detail_request.and_then(DetailRequest::rendered).is_some();
                     // Bootstrap with video, then let a quiet screen refine with native tiles.
@@ -949,13 +1000,14 @@ async fn run_peer(
                     fast_fit_since = None;
                     false
                 };
-                let desired = if quick_updates && !unzoomed_video && (!moving || copying) { Profile::Patches } else { profile.current };
+                let desired = if await_overview || quick_updates && !unzoomed_video && (!moving || copying) {
+                    Profile::Patches
+                } else { profile.current };
                 let mode_changed = configured != desired;
-                let fresh_geometry = geometry != Some(frame.geometry);
                 if fresh_geometry || mode_changed {
                     epoch = epoch.wrapping_add(1).max(1);
                     geometry = Some(frame.geometry);
-                    patches.reset();
+                    patches.reset(source_changed);
                     next_frame = now;
                     last_present = None;
                     last_content = None;
@@ -982,8 +1034,9 @@ async fn run_peer(
                     let (width, height) = Patches::dimensions(&frame);
                     send(&channels.control, json!({
                         "type":"status", "mode":if configured == Profile::Patches { StreamMode::Patches } else { StreamMode::Video },
-                        "generation":epoch, "revision":frame.geometry.revision, "width":width, "height":height,
+                        "generation":epoch, "revision":input_revision, "width":width, "height":height,
                         "source_width":frame.geometry.width, "source_height":frame.geometry.height,
+                        "display":crate::screen::source_id(frame.geometry.source),
                         "tile_cache":true,"detail_pipeline":true,"keep_view_lease":device.role == Role::View,
                         "compact_focus":device.role == Role::View, "text_input":true,
                         "bitrate":bitrate, "rtt":feedback.rtt, "cursor":frame.cursor, "cursor_seq":cursor_seq,
