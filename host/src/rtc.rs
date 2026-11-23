@@ -1209,7 +1209,7 @@ async fn run_peer(
                             let zoomed_view = detail_request.filter(|r| r.zoomed && r.rendered().is_some());
                             let regions = if let Some(view) = zoomed_view {
                                 [Some(view.viewport()), None, None]
-                            } else if unzoomed_video {
+                            } else if fast_fit {
                                 [None; 3]
                             } else if device.role == Role::View {
                                 [detail_request.filter(|request| request.zoomed).map(DetailRequest::viewport).or(pinned_region),
