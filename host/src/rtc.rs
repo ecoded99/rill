@@ -717,6 +717,7 @@ async fn run_peer(
     let mut patches = Patches::default();
     let mut patch_window = 1;
     let mut motion = ScreenMotion::default();
+    let mut fast_fit_since = None::<Instant>;
     let mut profile = AdaptiveProfile::default();
     let mut feedback = Sample::default();
     let mut pinned = None;
@@ -759,6 +760,7 @@ async fn run_peer(
                             viewport_changed = None;
                             settled_viewport = None;
                             patch_window = if independent_patches { 3 } else { 1 };
+                            fast_fit_since = None;
                             send(&channels.control, json!({"type":"active","serial":serial}));
                         }
                     }
@@ -936,8 +938,17 @@ async fn run_peer(
                 let detailed_viewport = detail_request.filter(|request| request.retain && request.zoomed).map(DetailRequest::viewport);
                 let moving = quick_updates && motion.needs_video(&frame, now, detailed_viewport);
                 let copying = moving && detail_request.is_some_and(|r| r.pipeline && r.cache) && patches.move_hinted(&frame);
-                let unzoomed_video = quick_updates && profile.current >= Profile::Balanced
+                let fast_fit = quick_updates && profile.current >= Profile::Balanced
                     && pinned.is_none() && !detail_request.is_some_and(|view| view.zoomed);
+                let unzoomed_video = if fast_fit {
+                    let since = *fast_fit_since.get_or_insert(now);
+                    let can_refine = detail_request.and_then(DetailRequest::rendered).is_some();
+                    // Bootstrap with video, then let a quiet screen refine with native tiles.
+                    !can_refine || now.duration_since(since) < Duration::from_secs(2)
+                } else {
+                    fast_fit_since = None;
+                    false
+                };
                 let desired = if quick_updates && !unzoomed_video && (!moving || copying) { Profile::Patches } else { profile.current };
                 let mode_changed = configured != desired;
                 let fresh_geometry = geometry != Some(frame.geometry);
