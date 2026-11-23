@@ -113,8 +113,7 @@ function startHost(exe, invite, extra = [], fixture) {
 function patchMode(page, limit = 30_000, maxRate) {
   return page.waitForFunction(maximum => {
     const canvas = document.getElementById("patch-canvas");
-    const route = document.getElementById("route").textContent;
-    const rate = Number(route.match(/(\d+) kbps/)?.[1]);
+    const rate = Math.round(window.rillLabStatus?.bitrate / 1000);
     return !document.getElementById("waiting").hidden ? false :
       !canvas.hidden && canvas.width >= 480 && (!maximum || rate <= maximum);
   }, maxRate, { timeout: limit });
@@ -416,7 +415,7 @@ async function main() {
           this.addEventListener("datachannel", event => {
             const channel = event.channel;
             window.rillLabChannels[channel.label] = channel;
-            if (monitors && channel.label === "control") {
+            if (channel.label === "control") {
               channel.addEventListener("message", ({ data }) => {
                 const packet = JSON.parse(data);
                 if (packet.type === "status") window.rillLabStatus = packet;
