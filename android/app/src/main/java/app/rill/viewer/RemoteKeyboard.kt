@@ -293,8 +293,10 @@ internal class RemoteImeView(context: Context, private val input: RemoteInput) :
             @RequiresApi(34)
             override fun replaceText(start: Int, end: Int, text: CharSequence, newCursorPosition: Int,
                                      textAttribute: TextAttribute?): Boolean {
-                if (!active() || start < 0 || end < start || end > composing.length) return false
-                val replacement = composing.replace(start, end, text).toString()
+                val from = minOf(start, end)
+                val to = maxOf(start, end)
+                if (!active() || from < 0 || to > composing.length) return false
+                val replacement = composing.replace(from, to, text).toString()
                 return commit(replacement)
             }
 
