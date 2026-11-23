@@ -500,6 +500,15 @@ def edge_checks(phone, reports):
         line = img.crop((x, 0, x + 1, img.height * 9 // 10))
         return sum(min(r - b, g - b) > 68 for r, g, b in line.getdata()) > 12
 
+    def toolbar_after_menu():
+        tree = phone.ui()
+        nodes = list(tree.iter("node"))
+        return (
+            phone.active_fixture(tree)
+            and any(n.get("content-desc") == "Hide viewer controls" for n in nodes)
+            and not any(n.get("text") == "Touch help" for n in nodes)
+        )
+
     try:
         phone.run("shell", "wm", "user-rotation", "lock", "0")
         phone.fit()
@@ -544,10 +553,17 @@ def edge_checks(phone, reports):
             print(f"Skipped theme switch to preserve the phone's {night} schedule", flush=True)
         phone.controls()
         phone.tap("Session options")
+        wait(lambda: phone.find("Touch help") is not None, 12, "session menu open")
         phone.run("shell", "input", "keyevent", "KEYCODE_BACK")
-        check(phone.find("Hide viewer controls") is not None, "Back closes the menu and keeps the session")
+        wait(toolbar_after_menu, 12, "Back closes the menu and keeps the session")
 
-        phone.tap("Fill")
+        fill = phone.find("Fill")
+        if fill is None:
+            phone.tap("Session options")
+            wait(lambda: phone.find("Fill") is not None, 12, "Fill in session menu")
+            phone.tap("Fill")
+        else:
+            phone.run("shell", "input", "tap", *map(str, phone.center(fill)))
         for source, orientation, color in [
             ((3440, 1440), "3", (49, 156, 76)),
             ((901, 1601), "1", (145, 51, 87)),

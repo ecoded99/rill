@@ -416,6 +416,8 @@ private fun Viewer(model: ViewerModel) {
     var fillMode by rememberSaveable { mutableStateOf(false) }
     var center by rememberSaveable(stateSaver = centerSaver) { mutableStateOf(Offset(.5f, .5f)) }
     val picture = model.picture
+    val display = picture?.display
+    var cameraDisplay by rememberSaveable { mutableStateOf(display) }
     BoxWithConstraints(Modifier.fillMaxSize().imePadding().clipToBounds().background(Color(0xff272b2d))
         .semantics { testTagsAsResourceId = true },
         contentAlignment = Alignment.Center) {
@@ -446,8 +448,11 @@ private fun Viewer(model: ViewerModel) {
                 requestedZoom = next
             }
         }
-        LaunchedEffect(picture?.display) {
-            if (picture?.display != null) reset(false)
+        LaunchedEffect(display) {
+            if (display != null && display != cameraDisplay) {
+                reset(false)
+                cameraDisplay = display
+            }
         }
         LaunchedEffect(model, viewport, picture?.display, picture?.inputRevision) {
             snapshotFlow { viewport.value }.collect { model.focus(it) }
