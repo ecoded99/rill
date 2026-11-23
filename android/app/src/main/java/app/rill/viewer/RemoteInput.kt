@@ -38,7 +38,7 @@ internal class RemoteInput(
     )
 
     fun changeKeyboard(open: Boolean) {
-        if (!open && keyboardOpen) imeView?.finishComposition()
+        if (!open && keyboardOpen) imeView?.dismiss()
         keyboardOpen = open
     }
 

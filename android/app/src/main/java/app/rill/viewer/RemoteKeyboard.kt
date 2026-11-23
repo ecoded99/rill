@@ -204,7 +204,7 @@ internal fun RemoteNavigation(input: RemoteInput, modifier: Modifier) {
 @Composable
 internal fun RemoteIme(input: RemoteInput, modifier: Modifier) {
     AndroidView(factory = { RemoteImeView(it, input) }, modifier = modifier,
-        update = { it.updateEpoch(input.keyboard.epoch) }, onRelease = { it.hide() })
+        update = { it.updateEpoch(input.keyboard.epoch) })
 }
 
 internal class RemoteImeView(context: Context, private val input: RemoteInput) : View(context) {
@@ -222,16 +222,32 @@ internal class RemoteImeView(context: Context, private val input: RemoteInput) :
         super.onAttachedToWindow()
         input.imeView = this
         requestFocus()
-        post { if (isAttachedToWindow) ime.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT) }
+        post {
+            if (isAttachedToWindow && input.imeView === this && input.keyboardOpen) {
+                ime.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
     }
 
     override fun onDetachedFromWindow() {
-        if (input.imeView === this) input.imeView = null
+        if (input.imeView === this) {
+            if (input.keyboardOpen) hideIme()
+            input.imeView = null
+        }
         connection = null
         super.onDetachedFromWindow()
     }
 
-    fun hide() { ime.hideSoftInputFromWindow(windowToken, 0) }
+    private fun hideIme() {
+        windowToken?.let { ime.hideSoftInputFromWindow(it, 0) }
+    }
+
+    fun dismiss() {
+        finishComposition()
+        // Hide while the editor still belongs to the window. AndroidView may detach it
+        // before its release callback runs, at which point its window token is gone.
+        hideIme()
+    }
 
     fun finishComposition() {
         connection?.takeIf { it.editable?.isNotEmpty() == true }?.finishComposingText()
