@@ -76,6 +76,7 @@ internal interface SessionListener {
     fun route(route: Route?)
     fun track(track: VideoTrack?)
     fun picture(picture: Picture)
+    fun textResult(serial: Int, applied: Boolean)
     fun displays(catalog: DisplayCatalog?)
     fun patch(bitmap: Bitmap)
     fun detail(tile: DetailTile)
@@ -176,20 +177,25 @@ internal class Session(
         active = null
     }
 
-    fun input(event: String, fields: JSONObject = JSONObject()): Boolean {
-        if (!host.canControl || closed) return false
-        val path = active?.takeIf { it.viable() } ?: return false
+    fun input(event: String, fields: JSONObject): Boolean = sendInput(event, fields) != null
+
+    fun sendText(text: String): Int? = sendInput("text", JSONObject().put("text", text))
+
+    private fun sendInput(event: String, fields: JSONObject): Int? {
+        if (!host.canControl || closed) return null
+        val path = active?.takeIf { it.viable() } ?: return null
         val picture = current
         val revision = picture?.inputRevision ?: 0
-        if ((event != "release" && revision == 0) || (event == "text" && picture?.textInput != true)) return false
+        if ((event != "release" && revision == 0) || (event == "text" && picture?.textInput != true)) return null
         val move = event == "move"
+        val serial = ++inputSerial
         val sent = path.send(if (move) "fast" else "control", fields.put("type", "input")
-            .put("event", event).put("revision", revision).put("serial", ++inputSerial),
+            .put("event", event).put("revision", revision).put("serial", serial),
             maxBuffered = if (move) 2400L else 8192L)
         // A reliable command can be a key or button release. A broken control path
         // must relinquish the lease instead of silently leaving input held.
         if (!move && !sent) path.reset()
-        return sent
+        return serial.takeIf { sent }
     }
 
     fun selectDisplay(id: String) {
@@ -378,6 +384,9 @@ internal class Session(
             "displays" -> if (path == active) {
                 displayCatalog = DisplayCatalog.parse(data)
                 listener.displays(displayCatalog)
+            }
+            "text_result" -> if (path == active) {
+                listener.textResult(data.getInt("serial"), data.getBoolean("applied"))
             }
             "status" -> if (path == active) {
                 tileCache = data.optBoolean("tile_cache", false)

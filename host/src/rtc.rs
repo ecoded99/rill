@@ -20,10 +20,10 @@ use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     net::IpAddr,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 struct Lease {
     session: String,
@@ -39,8 +39,8 @@ struct Leases {
 }
 
 impl Leases {
-    fn activate(&mut self, device: &Device, session: &str, serial: u64) -> bool {
-        if self
+    fn activate(&mut self, device: &Device, session: &str, serial: u64, gate: &PeerGate) -> bool {
+        if gate.closed() || self
             .versions
             .get(&device.id)
             .is_some_and(|previous| *previous >= serial)
@@ -99,24 +99,76 @@ fn active_viewer_and_superseded_controller_cannot_control() {
     let controller = device("controller", Role::Control);
     let replacement = device("replacement", Role::Control);
     let mut leases = Leases::default();
-    assert!(leases.activate(&viewer, "view", 1));
+    let gate = PeerGate::default();
+    assert!(leases.activate(&viewer, "view", 1, &gate));
     assert!(!leases.controls(&viewer, "view"));
-    assert!(leases.activate(&controller, "initial", 1));
+    assert!(leases.activate(&controller, "initial", 1, &gate));
     assert!(!leases.controls(&controller, "wrong"));
     assert!(leases.controls(&controller, "initial"));
-    assert!(leases.activate(&replacement, "new", 1));
+    assert!(leases.activate(&replacement, "new", 1, &gate));
     assert!(!leases.controls(&controller, "initial"));
     assert!(leases.controls(&replacement, "new"));
+}
+
+#[derive(Default)]
+struct PeerGate {
+    revoked: Arc<AtomicBool>,
+    overflowed: AtomicBool,
+}
+
+impl PeerGate {
+    fn closed(&self) -> bool {
+        self.revoked.load(Ordering::Acquire) || self.overflowed.load(Ordering::Acquire)
+    }
+
+    fn enqueue(&self, sender: &mpsc::Sender<(Channel, ClientMessage)>, channel: Channel, message: ClientMessage) {
+        if !self.closed() && matches!(sender.try_send((channel, message)), Err(mpsc::error::TrySendError::Full(_)))
+            && channel == Channel::Control {
+            self.overflowed.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reliable_overflow_is_terminal_even_after_queue_drains() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let gate = PeerGate::default();
+    gate.enqueue(&tx, Channel::Fast, ClientMessage::Deactivate);
+    gate.enqueue(&tx, Channel::Fast, ClientMessage::Deactivate);
+    assert!(!gate.closed());
+    gate.enqueue(&tx, Channel::Control, ClientMessage::Deactivate);
+    assert!(gate.closed());
+    assert!(rx.try_recv().is_ok());
+    gate.enqueue(&tx, Channel::Control, ClientMessage::Activate { serial: 2, independent_patches: true });
+    assert!(rx.try_recv().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn revoked_peer_cannot_reacquire_lease_with_queued_activation() {
+    let device = Device { id: "controller".into(), label: "Controller".into(), public_key: String::new(), role: Role::Control };
+    let gate = PeerGate::default();
+    let mut leases = Leases::default();
+    assert!(leases.activate(&device, "old", 1, &gate));
+    gate.revoked.store(true, Ordering::Release);
+    leases.release(&device, "old");
+    leases.versions.remove(&device.id);
+    assert!(!leases.activate(&device, "old", 2, &gate));
+    let new_authorization = PeerGate::default();
+    assert!(leases.activate(&device, "new", 1, &new_authorization));
 }
 
 struct Peer {
     device: Device,
     pc: PeerConnection,
+    gate: Arc<PeerGate>,
 }
 
 pub struct Rtc {
     factory: PeerConnectionFactory,
     peers: Mutex<HashMap<String, Peer>>,
+    authorizations: Mutex<HashMap<String, Arc<AtomicBool>>>,
     leases: Mutex<Leases>,
     screen: Arc<Screen>,
     synthetic: bool,
@@ -198,6 +250,7 @@ impl Rtc {
         Self {
             factory: PeerConnectionFactory::default(),
             peers: Mutex::new(HashMap::new()),
+            authorizations: Mutex::new(HashMap::new()),
             leases: Mutex::new(leases),
             screen,
             synthetic,
@@ -210,6 +263,7 @@ impl Rtc {
         device: Device,
         servers: Vec<RelayIceServer>,
         tailnet_ip: Option<IpAddr>,
+        authorization: Arc<AtomicBool>,
     ) -> Result<Value> {
         {
             let peers = self.peers.lock().unwrap();
@@ -293,20 +347,22 @@ impl Rtc {
             pixels,
         };
         let (tx, rx) = mpsc::channel(96);
+        let gate = Arc::new(PeerGate { revoked: authorization, ..PeerGate::default() });
         for (label, channel) in [
             (Channel::Control, &channels.control),
             (Channel::Fast, &channels.fast),
             (Channel::Pixels, &channels.pixels),
         ] {
             let tx = tx.clone();
+            let gate = gate.clone();
             channel.on_message(Some(Box::new(move |message| {
                 if message.binary && matches!(label, Channel::Control | Channel::Fast) {
                     if let Some(view) = DetailRequest::from_compact(message.data) {
-                        let _ = tx.try_send((label, ClientMessage::CompactFocus(view)));
+                        gate.enqueue(&tx, label, ClientMessage::CompactFocus(view));
                     }
                 } else if !message.binary && message.data.len() <= 2048 {
                     if let Ok(value) = serde_json::from_slice(message.data) {
-                        let _ = tx.try_send((label, value));
+                        gate.enqueue(&tx, label, value);
                     }
                 }
             })));
@@ -345,13 +401,14 @@ impl Rtc {
                 return Err(err);
             }
         };
-        self.peers.lock().unwrap().insert(
-            id.clone(),
-            Peer {
-                device: device.clone(),
-                pc: pc.clone(),
-            },
-        );
+        {
+            let mut peers = self.peers.lock().unwrap();
+            if gate.closed() {
+                pc.close();
+                anyhow::bail!("device session revoked");
+            }
+            peers.insert(id.clone(), Peer { device: device.clone(), pc: pc.clone(), gate: gate.clone() });
+        }
         let rill = self.clone();
         let session = id.clone();
         tokio::spawn(async move {
@@ -364,9 +421,9 @@ impl Rtc {
                 video,
                 sender,
                 rx,
+                gate,
             )
             .await;
-            rill.leases.lock().unwrap().release(&device, &session);
             rill.peers.lock().unwrap().remove(&session);
         });
         Ok(json!({ "session": id, "sdp": sdp, "ice_servers": servers }))
@@ -378,7 +435,7 @@ impl Rtc {
             .lock()
             .unwrap()
             .get(id)
-            .filter(|peer| peer.device.id == device.id)
+            .filter(|peer| peer.device.id == device.id && !peer.gate.closed())
             .context("unknown session")?
             .pc
             .clone();
@@ -387,7 +444,14 @@ impl Rtc {
         Ok(())
     }
 
+    pub(crate) fn authorization(&self, id: &str) -> Arc<AtomicBool> {
+        self.authorizations.lock().unwrap().entry(id.into()).or_default().clone()
+    }
+
     pub fn close_device(&self, id: &str) {
+        if let Some(fence) = self.authorizations.lock().unwrap().remove(id) {
+            fence.store(true, Ordering::Release);
+        }
         {
             let mut leases = self.leases.lock().unwrap();
             leases.active.remove(id);
@@ -412,6 +476,9 @@ impl Rtc {
     }
 
     pub fn close_all(&self) {
+        for (_, fence) in self.authorizations.lock().unwrap().drain() {
+            fence.store(true, Ordering::Release);
+        }
         {
             let mut leases = self.leases.lock().unwrap();
             leases.held.release();
@@ -687,6 +754,7 @@ async fn run_peer(
     video: NativeVideoSource,
     sender: RtpSender,
     mut messages: mpsc::Receiver<(Channel, ClientMessage)>,
+    gate: Arc<PeerGate>,
 ) {
     let start = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(16));
@@ -712,6 +780,8 @@ async fn run_peer(
     let mut geometry = None::<Geometry>;
     let mut epoch = 0u32;
     let mut input_serial = 0u32;
+    let mut text_serial = 0u32;
+    let mut pending_text = None::<(u32, oneshot::Receiver<bool>, Instant)>;
     let mut input_revision = 0u32;
     let mut previous_display = None;
     let mut await_overview = false;
@@ -731,8 +801,10 @@ async fn run_peer(
     let mut bitrate = 0u32;
     set_sender(&sender, Profile::Patches, device.role);
     loop {
+        if gate.closed() { break; }
         tokio::select! {
             Some((channel, message)) = messages.recv() => {
+                if gate.closed() { break; }
                 let compact = matches!(&message, ClientMessage::CompactFocus(_));
                 let message = match message {
                     ClientMessage::CompactFocus(view) if device.role == Role::View => {
@@ -748,7 +820,7 @@ async fn run_peer(
                 };
                 match message {
                     ClientMessage::Activate { serial, independent_patches } if channel == Channel::Control => {
-                        let accepted = rill.leases.lock().unwrap().activate(&device, &id, serial);
+                        let accepted = rill.leases.lock().unwrap().activate(&device, &id, serial, &gate);
                         if accepted {
                             signal = Instant::now();
                             let probe_wait = if (1..=UNMEASURED_CAPACITY).contains(&feedback.bitrate) {
@@ -775,7 +847,7 @@ async fn run_peer(
                     }
                     ClientMessage::SelectDisplay { id: source } if channel == Channel::Control && device.role == Role::Control => {
                         let mut leases = rill.leases.lock().unwrap();
-                        if leases.controls(&device, &id) && signal.elapsed() <= Duration::from_millis(2400)
+                        if !gate.closed() && leases.controls(&device, &id) && signal.elapsed() <= Duration::from_millis(2400)
                             && rill.screen.select(&source).unwrap_or(false) {
                             leases.held.release();
                         }
@@ -841,16 +913,26 @@ async fn run_peer(
                             continue;
                         }
                         let mut leases = rill.leases.lock().unwrap();
-                        if !leases.controls(&device, &id) || signal.elapsed() > Duration::from_millis(2400) {
+                        if gate.closed() || !leases.controls(&device, &id) || signal.elapsed() > Duration::from_millis(2400) {
                             continue;
                         }
                         if matches!(command, Input::Release) {
                             leases.held.release();
                             continue;
                         }
-                        if let Some(display) = geometry.filter(|display| input_revision == revision
+                        let target = geometry.filter(|display| input_revision == revision
                             && (!await_overview || patches.overview_acked())
-                            && rill.screen.current().is_some_and(|frame| frame.geometry == *display && frame.captured.elapsed() < Duration::from_secs(1))) {
+                            && rill.screen.current().is_some_and(|frame| frame.geometry == *display && frame.captured.elapsed() < Duration::from_secs(1)));
+                        if let Input::Text { text } = command {
+                            if let Some(display) = target.filter(|_| serial > text_serial && pending_text.is_none()) {
+                                pending_text = Some((serial, leases.held.apply_text(text, display, rill.synthetic), Instant::now()));
+                            } else {
+                                send(&channels.control, json!({"type":"text_result", "serial":serial, "applied":false}));
+                            }
+                            text_serial = text_serial.max(serial);
+                            continue;
+                        }
+                        if let Some(display) = target {
                             if reliable || serial > input_serial {
                                 input_serial = input_serial.max(serial);
                                 leases.held.apply(command.clone(), display, rill.synthetic);
@@ -863,7 +945,7 @@ async fn run_peer(
                                         last_activity = Some(((x, y), Instant::now()));
                                         next_frame = Instant::now();
                                     }
-                                    Input::Key { down: true, .. } | Input::Text { .. } => {
+                                    Input::Key { down: true, .. } => {
                                         let now = Instant::now();
                                         if let Some(point) = rill.screen.current().and_then(|frame| frame.activity) {
                                             last_activity = Some((point, now));
@@ -880,6 +962,17 @@ async fn run_peer(
             }
             _ = tick.tick() => {
                 let now = Instant::now();
+                if let Some((serial, receipt, started)) = &mut pending_text {
+                    let applied = match receipt.try_recv() {
+                        Ok(applied) => Some(applied),
+                        Err(oneshot::error::TryRecvError::Empty) if started.elapsed() < Duration::from_secs(4) => None,
+                        Err(_) => Some(false),
+                    };
+                    if let Some(applied) = applied {
+                        send(&channels.control, json!({"type":"text_result", "serial":*serial, "applied":applied}));
+                        pending_text = None;
+                    }
+                }
                 let failed = matches!(pc.connection_state(), PeerConnectionState::Failed | PeerConnectionState::Closed);
                 let never_connected = now.duration_since(start) > Duration::from_secs(16)
                     && channels.control.state() != DataChannelState::Open;
@@ -950,7 +1043,8 @@ async fn run_peer(
                 let Some(frame) = current else {
                     let interrupted = geometry.take().is_some();
                     if interrupted && device.role == Role::Control {
-                        rill.leases.lock().unwrap().held.release();
+                        let mut leases = rill.leases.lock().unwrap();
+                        if leases.controls(&device, &id) { leases.held.release(); }
                     }
                     if interrupted || last_status.is_none_or(|sent: Instant| sent.elapsed() >= Duration::from_secs(1)) {
                         send(&channels.control, json!({"type":"waiting"}));
@@ -963,7 +1057,8 @@ async fn run_peer(
                 if fresh_geometry {
                     input_revision = input_revision.wrapping_add(1).max(1);
                     if device.role == Role::Control {
-                        rill.leases.lock().unwrap().held.release();
+                        let mut leases = rill.leases.lock().unwrap();
+                        if leases.controls(&device, &id) { leases.held.release(); }
                     }
                     if source_changed {
                         // A video frame has no source revision. First require receipt
@@ -1137,6 +1232,7 @@ async fn run_peer(
     if path_live {
         rill.screen.viewers.fetch_sub(1, Ordering::Relaxed);
     }
+    rill.leases.lock().unwrap().release(&device, &id);
     pc.close();
 }
 

@@ -63,6 +63,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.webrtc.EglBase
@@ -151,6 +152,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         ready = { host?.canControl == true && path != null && warning.isEmpty() && (picture?.inputRevision ?: 0) != 0 },
         picture = { picture },
         send = { event, fields -> session?.input(event, fields) == true },
+        sendText = { session?.sendText(it) },
     )
     @Volatile private var lastFrame = 0L
     private var displayReady = false
@@ -193,6 +195,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
 
     fun disconnect() {
         if (remoteInput.touchpad) remoteInput.changeTouchpad(false) else remoteInput.release()
+        remoteInput.clearDraft()
         session?.close()
         session = null
         host = null
@@ -237,6 +240,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         warning = if (route == null) "Reconnecting · showing the last image" else "Waiting for a fresh image…"
     }
     override fun track(track: VideoTrack?) { this.track = track }
+    override fun textResult(serial: Int, applied: Boolean) = remoteInput.textResult(serial, applied)
     override fun picture(picture: Picture) {
         val previous = this.picture
         if (previous != null && previous.inputRevision != picture.inputRevision) remoteInput.release()
@@ -299,6 +303,11 @@ private val centerSaver = listSaver<Offset, Float>(
 private fun Viewer(model: ViewerModel) {
     var toolsOpen by rememberSaveable { mutableStateOf(true) }
     var keyboardOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(model.remoteInput.pendingText) {
+        val serial = model.remoteInput.pendingText ?: return@LaunchedEffect
+        delay(6_000)
+        model.remoteInput.textResult(serial, false)
+    }
     val context = LocalContext.current
     DisposableEffect(context) {
         val window = (context as ComponentActivity).window

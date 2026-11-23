@@ -1,11 +1,13 @@
 use crate::screen::Geometry;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use tokio::sync::oneshot;
 
 const MAX_TEXT_UNITS: usize = 256;
 
 fn valid_text(text: &str) -> bool {
-    !text.is_empty() && text.len() <= MAX_TEXT_UNITS * 4 && text.encode_utf16().count() <= MAX_TEXT_UNITS
+    text.len() <= MAX_TEXT_UNITS * 4 && text.encode_utf16().count() <= MAX_TEXT_UNITS
+        && text.chars().any(|ch| !ch.is_control())
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -53,7 +55,7 @@ impl HeldInput {
     }
 
     pub fn apply(&mut self, action: Input, display: Geometry, synthetic: bool) {
-        if synthetic || matches!(&action, Input::Text { text } if !valid_text(text)) {
+        if synthetic || matches!(&action, Input::Text { .. }) {
             return;
         }
         #[cfg(windows)]
@@ -89,10 +91,26 @@ impl HeldInput {
                     }
                 }
             }
-            Input::Text { text } => native::text(&text),
             Input::Release => self.release(),
             _ => {}
         }
+    }
+
+    pub fn apply_text(&mut self, text: String, display: Geometry, synthetic: bool) -> oneshot::Receiver<bool> {
+        let (reply, receipt) = oneshot::channel();
+        if !valid_text(&text) {
+            let _ = reply.send(false);
+            return receipt;
+        }
+        #[cfg(windows)]
+        if let Some(service) = &self.service {
+            service.text(text, display, reply);
+            return receipt;
+        }
+        #[cfg(not(windows))]
+        let _ = display;
+        let _ = reply.send(synthetic || native::text(&text));
+        receipt
     }
 
     pub fn release(&mut self) {
@@ -236,7 +254,7 @@ mod native {
         })
     }
 
-    pub fn text(text: &str) {
+    pub fn text(text: &str) -> bool {
         let units = text.chars().filter(|ch| !ch.is_control()).flat_map(|ch| {
                 let mut units = [0; 2];
                 let count = ch.encode_utf16(&mut units).len();
@@ -250,9 +268,7 @@ mod native {
                 } },
             })
         }).collect();
-        if !inputs.is_empty() {
-            unsafe { SendInput(&inputs, size_of::<INPUT>() as i32); }
-        }
+        !inputs.is_empty() && unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize == inputs.len() }
     }
 
     fn send(input: INPUT) -> bool {
@@ -267,6 +283,7 @@ fn text_limit_counts_windows_utf16_units() {
     assert!(valid_text(&"🙂".repeat(128)));
     assert!(!valid_text(&"🙂".repeat(129)));
     assert!(!valid_text(""));
+    assert!(!valid_text("\n\t"));
 }
 
 #[cfg(not(windows))]
@@ -280,7 +297,7 @@ mod native {
         false
     }
     pub fn scroll(_: i32) {}
-    pub fn text(_: &str) {}
+    pub fn text(_: &str) -> bool { false }
     pub fn key(_: u16, _: bool) -> bool {
         false
     }

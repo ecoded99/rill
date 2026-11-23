@@ -24,6 +24,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 import kotlin.math.abs
 
@@ -31,6 +32,7 @@ internal class RemoteInput(
     private val ready: () -> Boolean,
     private val picture: () -> Picture?,
     private val send: (String, JSONObject) -> Boolean,
+    private val sendText: (String) -> Int?,
 ) {
     var touchpad by mutableStateOf(false)
         private set
@@ -40,6 +42,12 @@ internal class RemoteInput(
         private set
     private var nextMove = 0L
     private val heldKeys = mutableSetOf<Int>()
+    var draft by mutableStateOf("")
+        private set
+    var pendingText by mutableStateOf<Int?>(null)
+        private set
+    var textNotice by mutableStateOf<String?>(null)
+        private set
 
     fun changeTouchpad(enabled: Boolean) {
         if (enabled == touchpad) return
@@ -93,9 +101,31 @@ internal class RemoteInput(
         if (ready() && !dragging) send("scroll", coordinates().put("dy", delta))
     }
 
-    fun text(value: String): Boolean {
-        val text = value.take(256).let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }
-        return ready() && text.isNotEmpty() && send("text", JSONObject().put("text", text))
+    fun editDraft(value: String) {
+        if (pendingText != null) return
+        draft = value.take(256).let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }
+        textNotice = null
+    }
+
+    fun submitDraft() {
+        if (pendingText != null || draft.isEmpty()) return
+        pendingText = if (ready()) sendText(draft) else null
+        textNotice = if (pendingText != null) "Waiting for Windows to confirm…"
+            else "Could not send text. Your draft is still here."
+    }
+
+    fun textResult(serial: Int, applied: Boolean) {
+        if (pendingText != serial) return
+        pendingText = null
+        if (applied) draft = ""
+        textNotice = if (applied) "Text sent to Windows."
+            else "Text unconfirmed. Check the remote window before retrying."
+    }
+
+    fun clearDraft() {
+        pendingText = null
+        draft = ""
+        textNotice = null
     }
 
     private fun key(code: Int, down: Boolean) = send("key", JSONObject().put("key", code).put("down", down))
@@ -120,6 +150,7 @@ internal class RemoteInput(
         pointer = null
         nextMove = 0
         heldKeys.clear()
+        pendingText?.let { textResult(it, false) }
     }
 }
 
@@ -206,19 +237,19 @@ internal fun Modifier.remoteTouchpad(input: RemoteInput, width: Float, height: F
 
 @Composable
 internal fun RemoteKeyboard(input: RemoteInput, canType: Boolean, close: () -> Unit) {
-    var text by remember { mutableStateOf("") }
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    fun send() { if (input.text(text)) text = "" }
     AlertDialog(onDismissRequest = close, title = { Text("Remote keyboard") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (canType) {
-                OutlinedTextField(text, { text = it.take(256) }, Modifier.fillMaxWidth().focusRequester(focus),
+                OutlinedTextField(input.draft, input::editDraft, Modifier.fillMaxWidth().focusRequester(focus),
                     label = { Text("Text to send") }, singleLine = true,
+                    readOnly = input.pendingText != null,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { send() }))
+                    keyboardActions = KeyboardActions(onSend = { input.submitDraft() }))
                 LaunchedEffect(Unit) { focus.requestFocus(); keyboard?.show() }
             }
+            input.textNotice?.let { Text(it) }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 TextButton(onClick = { input.tapKey(8) }) { Text("Delete") }
                 TextButton(onClick = { input.tapKey(9) }) { Text("Tab") }
@@ -229,6 +260,7 @@ internal fun RemoteKeyboard(input: RemoteInput, canType: Boolean, close: () -> U
             }
         }
     }, confirmButton = {
-        if (canType) TextButton(onClick = { send() }, enabled = text.isNotEmpty()) { Text("Send") }
+        if (canType) TextButton(onClick = input::submitDraft,
+            enabled = input.draft.isNotEmpty() && input.pendingText == null) { Text("Send") }
     }, dismissButton = { TextButton(onClick = close) { Text("Close") } })
 }
