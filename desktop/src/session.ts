@@ -122,7 +122,7 @@ export class RemoteSession {
   }
 
   private reportVideoViewport(): void {
-    if (this.host.role !== "view" || !this.active?.viable || !this.revision) return;
+    if (this.host.role !== "view" || !this.active?.viable) return;
     const size = this.events.videoViewport();
     if (!size || (size[0] === this.sentVideoViewport?.[0] && size[1] === this.sentVideoViewport?.[1])) return;
     if (this.active.send("control", { type: "video_viewport", size })) this.sentVideoViewport = size;
@@ -163,6 +163,7 @@ export class RemoteSession {
     this.events.route(path?.route ?? null);
     if (path) {
       path.send("control", { type: "activate", serial: ++this.lease, independent_patches: true });
+      this.reportVideoViewport();
       path.send("control", { type: "focus", ...this.focus });
       if (path.stream) this.events.track(path.stream);
     }

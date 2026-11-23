@@ -266,7 +266,7 @@ function connectTo(peer: Remote): void {
     },
     age: () => status?.mode === "video" && currentPicture ? Math.round(performance.now() - currentPicture) : 0,
     videoViewport: () => {
-      const { width, height } = surface.getBoundingClientRect();
+      const { width, height } = (surface.hidden ? viewport : surface).getBoundingClientRect();
       const physical = [Math.round(width * devicePixelRatio), Math.round(height * devicePixelRatio)] as [number, number];
       return physical[0] > 0 && physical[1] > 0 ? physical : null;
     },
