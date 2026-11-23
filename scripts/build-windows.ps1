@@ -5,6 +5,18 @@ $ErrorActionPreference = 'Stop'
 $project = Split-Path $PSScriptRoot -Parent
 Set-Location -LiteralPath $project
 if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = $BuildDirectory }
+$env:CARGO_TARGET_DIR = [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+$metadata = cargo metadata --locked --no-deps --format-version 1
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+$packages = ($metadata | ConvertFrom-Json).packages
+$hostVersion = ($packages | Where-Object name -eq 'rill-host').version
+$desktopVersion = ($packages | Where-Object name -eq 'rill-desktop').version
+$tauri = Get-Content -Raw desktop/src-tauri/tauri.conf.json | ConvertFrom-Json
+$frontend = Get-Content -Raw desktop/package.json | ConvertFrom-Json
+if (!$desktopVersion -or $hostVersion -ne $desktopVersion -or
+    $tauri.version -ne $desktopVersion -or $frontend.version -ne $desktopVersion) {
+    throw 'The Rust host, Rust desktop, Tauri bundle, and frontend versions must match.'
+}
 if (-not $env:CXX) {
     $compiler = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
     if ($compiler) { $env:CXX = $compiler.Source }
@@ -24,16 +36,31 @@ cargo build --locked --release -p rill-host
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $sidecar = Join-Path $project 'desktop/src-tauri/binaries'
 New-Item -ItemType Directory -Force -Path $sidecar | Out-Null
-Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release/rill-host.exe') -Destination (Join-Path $sidecar 'rill-host-x86_64-pc-windows-msvc.exe')
+$hostExe = Join-Path $env:CARGO_TARGET_DIR 'release/rill-host.exe'
+$builtHostVersion = & $hostExe --version
+if ($LASTEXITCODE -or $builtHostVersion -ne "rill-host $desktopVersion") {
+    throw 'The built host version does not match the desktop bundle.'
+}
+$stagedHost = Join-Path $sidecar 'rill-host-x86_64-pc-windows-msvc.exe'
+Copy-Item -LiteralPath $hostExe -Destination $stagedHost
+if ((Get-FileHash -LiteralPath $hostExe).Hash -ne (Get-FileHash -LiteralPath $stagedHost).Hash) {
+    throw 'The staged host does not match the host from this build.'
+}
 
 Set-Location -LiteralPath (Join-Path $project 'desktop')
 npm.cmd ci --no-audit --no-fund
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 npm.cmd run tauri build -- --bundles nsis
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-$setup = Get-ChildItem (Join-Path $env:CARGO_TARGET_DIR 'release/bundle/nsis') -Filter '*.exe' |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if (-not $setup) { throw 'The NSIS installer was not generated.' }
+$setup = Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "release/bundle/nsis/$($tauri.productName)_${desktopVersion}_x64-setup.exe")
+$desktopExe = Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release/rill-desktop.exe')
+if ($setup.VersionInfo.ProductVersion -ne $desktopVersion -or
+    $desktopExe.VersionInfo.ProductVersion -ne $desktopVersion) {
+    throw 'The finished installer or desktop executable version does not match the build.'
+}
 $out = Join-Path $project 'dist'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
-Copy-Item -LiteralPath $setup.FullName -Destination (Join-Path $out 'Rill-Windows-x64-Setup.exe')
+$installer = Join-Path $out 'Rill-Windows-x64-Setup.exe'
+Copy-Item -LiteralPath $setup.FullName -Destination $installer
+Write-Output "Built Rill $desktopVersion for Windows x64."
+Get-FileHash -LiteralPath $installer, $stagedHost
