@@ -361,7 +361,9 @@ async function main() {
       headless: true,
       args: ["--disable-features=WebRtcHideLocalIpsWithMdns"],
     });
-    const page = await browser.newPage();
+    const page = await browser.newPage(suite === "startup"
+      ? { viewport: { width: 2048, height: 1220 } }
+      : undefined);
     const requestFailures = [];
     page.on("console", message => {
       if (message.type() === "error") requestFailures.push(message.text().replace(/\/v1\/host\/[-_A-Za-z0-9]+/g, "/v1/host/<id>"));
@@ -482,7 +484,7 @@ async function main() {
       await page.waitForFunction(() => window.rillLabFirstPicture, undefined, { timeout: 5000 });
       const first = await page.evaluate(() => window.rillLabFirstPicture);
       console.log(JSON.stringify({ first, role: suite === "startup" ? "view" : "control" }));
-      const minimum = suite === "startup" ? 854 : 960;
+      const minimum = suite === "startup" ? 1500 : 960;
       if (first.mode !== "video" || first.width < minimum || first.contrast < 30 || first.ms > 1500) {
         throw Error("The first visible frame missed the fast-link quality target");
       }
