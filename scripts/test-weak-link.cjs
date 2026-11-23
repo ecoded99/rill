@@ -2,10 +2,11 @@ const assert = require("node:assert/strict");
 const dgram = require("node:dgram");
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
-const { mkdirSync, mkdtempSync, unlinkSync, writeFileSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, realpathSync, unlinkSync, writeFileSync } = require("node:fs");
 const { join, resolve } = require("node:path");
 const { networkInterfaces, tmpdir } = require("node:os");
 const { setTimeout: pause } = require("node:timers/promises");
+const checkLabFirewall = require("./check-lab-firewall.cjs");
 const workspace = resolve(__dirname, "..");
 const { chromium } = require(require.resolve("playwright", { paths: [join(workspace, "desktop")] }));
 
@@ -82,9 +83,7 @@ function forward(input, output, target, source, downstream = false) {
   });
 }
 
-function startHost(invite, extra = [], fixture) {
-  const build = process.env.CARGO_TARGET_DIR ?? join(workspace, "target");
-  const exe = process.env.RILL_TEST_HOST_EXE ?? join(build, "release", "rill-host.exe");
+function startHost(exe, invite, extra = [], fixture) {
   const runs = monitors ? tmpdir() : join(workspace, ".rill-test");
   mkdirSync(runs, { recursive: true });
   const state = mkdtempSync(join(runs, "network-"));
@@ -346,6 +345,9 @@ async function monitorCases(page, topology) {
 }
 
 async function main() {
+  const build = process.env.CARGO_TARGET_DIR ?? join(workspace, "target");
+  const exe = realpathSync(process.env.RILL_TEST_HOST_EXE ?? join(build, "release", "rill-host.exe"));
+  checkLabFirewall(exe, direct ? undefined : realpathSync(process.execPath));
   let address, toHost, toViewer, hostTarget, viewerTarget;
   let local, browser;
   try {
@@ -378,7 +380,7 @@ async function main() {
       }
     });
     const fixture = startup ? await page.evaluate(stripeFixture) : undefined;
-    local = startHost(viewOnly || suite === "startup" ? "--view-invite" : "--control-invite",
+    local = startHost(exe, viewOnly || suite === "startup" ? "--view-invite" : "--control-invite",
       direct ? ["--cap-kbps", "128"] : [], fixture);
     const invitation = await local.code;
     if (!direct) {

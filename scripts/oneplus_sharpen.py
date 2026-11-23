@@ -32,7 +32,7 @@ def publish_json(path, data):
 
 
 class ShapedLink:
-    def __init__(self, root, phone, flags):
+    def __init__(self, root, phone, flags, node):
         self.lab = root / ".rill-test"
         wlan = phone.run("shell", "ip", "-4", "-o", "addr", "show", "wlan0")
         address = re.search(r"\binet ([\d.]+)/", wlan)
@@ -50,7 +50,7 @@ class ShapedLink:
         (self.lab / "pan-counters.json").unlink(missing_ok=True)
         self.configure(1000, 0)
         self.job = subprocess.Popen(
-            ["node", str(root / "scripts/oneplus-link.cjs")],
+            [node, root / "scripts/oneplus-link.cjs"],
             cwd=root,
             env=dict(os.environ, **self.env),
             creationflags=flags,

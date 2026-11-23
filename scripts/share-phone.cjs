@@ -1,8 +1,9 @@
 const { execFileSync, spawn } = require("node:child_process");
-const { existsSync, mkdirSync, readFileSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } = require("node:fs");
 const { join, resolve } = require("node:path");
 const { createInterface } = require("node:readline");
 const { setTimeout: pause } = require("node:timers/promises");
+const checkLabFirewall = require("./check-lab-firewall.cjs");
 
 const root = resolve(__dirname, "..");
 const output = join(root, "output");
@@ -12,7 +13,8 @@ const activeFile = join(state, "launcher.json");
 const installedHost = join(process.env.ProgramFiles, "Rill", "rill-host.exe");
 const workspaceHost = join(root, "target", "release", "rill-host.exe");
 const overrideHost = process.env.RILL_PHONE_HOST_EXE;
-const host = overrideHost ? resolve(overrideHost) : existsSync(installedHost) ? installedHost : workspaceHost;
+const selectedHost = overrideHost ? resolve(overrideHost) : existsSync(installedHost) ? installedHost : workspaceHost;
+const host = existsSync(selectedHost) ? realpathSync(selectedHost) : selectedHost;
 const tailscale = join(process.env.ProgramFiles, "Tailscale", "tailscale.exe");
 const port = 35833;
 
@@ -40,11 +42,11 @@ async function main() {
     console.log("Signed-in sharing is already running. Open " + qrFile + " or use --refresh for a new code.");
     return;
   }
-  if (running) {
-    process.kill(running.pid);
-    await pause(800);
-  }
   if (mode === "--stop") {
+    if (running) {
+      process.kill(running.pid);
+      await pause(800);
+    }
     console.log("Signed-in sharing is off.");
     return;
   }
@@ -58,6 +60,11 @@ async function main() {
     throw Error("Connect Tailscale on this Windows PC first.");
   }
   const { toFile } = require(require.resolve("qrcode", { paths: [join(root, "desktop")] }));
+  checkLabFirewall(host);
+  if (running) {
+    process.kill(running.pid);
+    await pause(800);
+  }
   mkdirSync(state, { recursive: true });
   mkdirSync(output, { recursive: true });
   const child = spawn(host, ["--tailscale", "--port", String(port), "--state", state, "--view-invite"], {

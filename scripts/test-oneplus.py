@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -899,6 +900,18 @@ def main():
         parser.error("Use a runner-owned shaped host and at least one trial for physical UDP measurements")
     if args.existing and (args.viewport_only or args.edges_only or args.cap_kbps is not None):
         parser.error("Viewport telemetry and bandwidth caps require a runner-owned synthetic host")
+    if not args.existing:
+        args.host = args.host.resolve(strict=True)
+        firewall = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File",
+                    ROOT / "scripts/check-lab-firewall.ps1", "-HostExecutable", args.host]
+        if args.sharpen_link or args.startup_network:
+            node = shutil.which("node.exe")
+            if not node:
+                parser.error("Install Node.js to run the UDP shaper")
+            node = Path(node).resolve(strict=True)
+            firewall.extend(["-ShaperExecutable", node])
+        if subprocess.run(firewall, creationflags=HOST_FLAGS).returncode:
+            parser.exit(1)
     phone = Phone()
     state = Path(os.environ["LOCALAPPDATA"]) / "RillOnePlusLab" / args.role
     identity_file = state / "fixture-host.txt"
@@ -941,7 +954,7 @@ def main():
             rates = [int(value) for value in args.sharpen_link.split(",")] if args.sharpen_link else []
             if any(rate not in (32, 128, 1000) for rate in rates):
                 parser.error("Supported UDP profiles are 32, 128 and 1000 kbps")
-            link = ShapedLink(ROOT, phone, HOST_FLAGS)
+            link = ShapedLink(ROOT, phone, HOST_FLAGS, node)
             fixture_env.update(link.env)
         host = subprocess.Popen(
             [*host_args, "--" + args.role + "-invite"],

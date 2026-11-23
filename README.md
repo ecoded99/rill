@@ -56,6 +56,8 @@ The Windows lab uses a synthetic desktop with a clickable color target. From the
 
 Run the same script with `freshness` to verify that the last image stays marked stale until a new one arrives, or `permissions` to check that a viewing grant cannot control the host and a used invite cannot pair a second device. These direct tests skip the Node UDP shaper. Rill and the browser still use WebRTC sockets for the session.
 
+The Windows lab and signed-in phone launcher check existing firewall policy before starting a host. The check looks for enabled inbound application allows for the host's exact path, TCP and UDP, and each active firewall profile. WebRTC chooses listening ports and interfaces at runtime, so the check requires rules that cover those dynamic binds. Shaped tests also check inbound UDP for the Node executable. Reuse an approved build path with `RILL_TEST_HOST_EXE` for the desktop lab or `--host` for the Android runner. A physical phone still receives media over LAN even when ADB carries signaling. [Windows Firewall application notifications](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/filter-origin-documentation)
+
 | Release test | Expected result |
 |---|---|
 | 128 kbps, 300 ms RTT, 2 percent loss | At least 95 of 100 actions show the correct remote pixels within two seconds. |
