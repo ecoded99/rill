@@ -6,6 +6,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -32,17 +33,30 @@ data class DisplayCatalog(val choices: List<DisplayChoice>, val selected: String
 
 @Composable
 internal fun DisplayPicker(catalog: DisplayCatalog, select: (String) -> Unit) {
-    Text("Shared display", Modifier.padding(start = 16.dp, top = 8.dp),
+    val canSwitch = catalog.canSelect && catalog.choices.size > 1
+    Text(if (canSwitch) "Switch monitor" else "Shared monitor", Modifier.padding(start = 16.dp, top = 8.dp),
         style = MaterialTheme.typography.labelMedium)
+    if (!canSwitch) {
+        val current = catalog.choices.find { it.id == catalog.selected }
+        Text(current?.monitorLabel() ?: "Waiting for monitor", Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            style = MaterialTheme.typography.bodyMedium)
+        return
+    }
     for (choice in catalog.choices) {
         val isSelected = choice.id == catalog.selected
-        val label = choice.label + if (choice.primary) " (primary)" else ""
         DropdownMenuItem(
-            text = { Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-            trailingIcon = if (isSelected) ({ Text("Current", style = MaterialTheme.typography.labelSmall) }) else null,
+            text = {
+                Text(choice.monitorLabel(), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    color = if (isSelected) MaterialTheme.colorScheme.onSurface else Color.Unspecified)
+            },
+            trailingIcon = if (isSelected) ({
+                Text("Current", color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelSmall)
+            }) else null,
             modifier = Modifier.semantics { selected = isSelected },
-            enabled = catalog.canSelect && !isSelected,
+            enabled = !isSelected,
             onClick = { select(choice.id) },
         )
     }
 }
+
+private fun DisplayChoice.monitorLabel() = label + if (primary) " (primary)" else ""

@@ -1,4 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import QRCode from "qrcode";
 import "@fontsource/inter/400.css";
 import "@fontsource/inter/500.css";
@@ -31,8 +32,12 @@ const save = () => localStorage.setItem("rill-devices", JSON.stringify(peers));
 const pairDialog = byId<HTMLDialogElement>("pair-dialog");
 const display = byId<HTMLSelectElement>("display");
 const viewerDisplay = byId<HTMLSelectElement>("viewer-display");
+const viewer = byId("viewer");
 const surface = byId("surface");
 const waiting = byId("waiting");
+const keyboardDialog = byId<HTMLDialogElement>("keyboard-dialog");
+const focusRemote = button("focus-remote");
+const nativeWindow = isTauri() ? getCurrentWindow() : null;
 const video = byId<HTMLVideoElement>("remote-video");
 const canvas = byId<HTMLCanvasElement>("patch-canvas");
 const context = canvas.getContext("2d")!;
@@ -56,6 +61,51 @@ let focus = { x: 0.5, y: 0.5 };
 let pinRequested = false;
 let pinEnabled = false;
 let lastDiagnostics = "";
+let nativeFullscreen = false;
+let fullscreenChanging = false;
+
+function isSessionFullscreen(): boolean {
+  return nativeFullscreen || document.fullscreenElement === viewer;
+}
+
+function renderFullscreen(): void {
+  const active = isSessionFullscreen();
+  viewer.classList.toggle("session-fullscreen", active);
+  text("fullscreen", active ? "Exit full screen" : "Full screen");
+}
+
+async function setSessionFullscreen(enabled: boolean): Promise<void> {
+  if (fullscreenChanging || enabled === isSessionFullscreen()) return;
+  const remote = activeRemote;
+  fullscreenChanging = true;
+  text("fullscreen-error", "");
+  try {
+    if (nativeWindow) {
+      await nativeWindow.setFullscreen(enabled);
+      nativeFullscreen = enabled;
+    } else if (enabled) {
+      await viewer.requestFullscreen();
+    } else {
+      await document.exitFullscreen();
+    }
+  } catch {
+    text("fullscreen-error", enabled ? "Couldn’t enter full screen." : "Couldn’t exit full screen.");
+  } finally {
+    fullscreenChanging = false;
+    renderFullscreen();
+    // The session can end while the browser or native window is still entering full screen.
+    if (enabled && activeRemote !== remote) void setSessionFullscreen(false);
+  }
+}
+
+document.addEventListener("fullscreenchange", renderFullscreen);
+button("fullscreen").disabled = !nativeWindow && !document.fullscreenEnabled;
+button("fullscreen").onclick = () => void setSessionFullscreen(!isSessionFullscreen());
+button("remote-keyboard").onclick = () => keyboardDialog.showModal();
+focusRemote.onclick = () => {
+  keyboardDialog.close();
+  surface.focus();
+};
 
 bindRemotePointerPreference(input("show-remote-pointer"), surface);
 
@@ -146,6 +196,7 @@ function showWarning(message: string): void {
   text("waiting", message);
   text("remote-status", message);
   show("waiting", true);
+  focusRemote.disabled = true;
 }
 
 function freshPicture(): void {
@@ -153,6 +204,7 @@ function freshPicture(): void {
   session?.pictureDisplayed();
   show("waiting", false);
   show("surface", true);
+  if (focusRemote.disabled) focusRemote.disabled = false;
   const permission = activeRemote?.role === "control" ? "Full control" : "View only";
   const mode = status?.mode === "patches" ? "Low bandwidth" : "Live";
   const label = mode + " · " + permission;
@@ -193,6 +245,7 @@ function renderViewerDisplays(catalog: DisplayCatalog | null): void {
   show("viewer-display-field", choices.length > 0);
   viewerDisplay.disabled = !catalog?.can_select || activeRemote?.role !== "control" || choices.length <= 1;
   displayOptions(viewerDisplay, choices, catalog?.selected ?? null);
+  viewerDisplay.title = viewerDisplay.selectedOptions[0]?.text ?? "";
 }
 
 viewerDisplay.onchange = () => {
@@ -208,6 +261,9 @@ function connectTo(peer: Remote): void {
   show("empty-view", false);
   show("session-bar", true);
   show("session-tools", true);
+  show("remote-keyboard", peer.role === "control");
+  if (peer.role === "control") surface.setAttribute("aria-describedby", "keyboard-release");
+  else surface.removeAttribute("aria-describedby");
   text("remote-name", peer.label);
   showWarning("Connecting…");
   session = new RemoteSession(peer, {
@@ -284,6 +340,9 @@ function disconnect(): void {
   session?.close();
   session = null;
   activeRemote = null;
+  keyboardDialog.close();
+  text("fullscreen-error", "");
+  void setSessionFullscreen(false);
   status = null;
   displayedSource = undefined;
   displayedRevision = undefined;
@@ -359,6 +418,8 @@ function renderZoom(): void {
   surface.style.transform = "scale(" + zoom + ")";
   button("zoom-out").disabled = zoom <= 1;
   button("zoom-in").disabled = zoom >= 4;
+  const level = Math.round(zoom * 100) + "%";
+  if (byId("zoom-level").textContent !== level) text("zoom-level", level);
 }
 
 function fit(): void {

@@ -2,5 +2,5 @@
   "identifier": "main",
   "description": "Local Windows application window",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-set-fullscreen"]
 }

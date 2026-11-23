@@ -24,9 +24,33 @@
         </aside>
         <section id="viewer" class="viewer" aria-label="Remote desktop">
           <header class="session-bar" id="session-bar" hidden>
-            <div><strong id="remote-name"></strong><div id="remote-status" class="muted small" role="status">Connecting…</div></div>
-            <button id="disconnect" class="button" type="button">Disconnect</button>
+            <div class="session-identity">
+              <strong id="remote-name"></strong>
+              <div class="session-meta muted small">
+                <span id="remote-status" role="status">Connecting…</span>
+                <span id="route"></span>
+              </div>
+            </div>
+            <div id="session-tools" class="session-tools" role="group" aria-label="Session controls" hidden>
+              <div class="session-options">
+                <label id="viewer-display-field" hidden>Monitor <select id="viewer-display" class="button" disabled></select></label>
+                <label><input id="show-remote-pointer" type="checkbox" checked /> Show remote pointer</label>
+              </div>
+              <div class="tools session-zoom" role="group" aria-label="View scale">
+                <button id="zoom-out" type="button" class="button compact" aria-label="Zoom out" title="Zoom out">−</button>
+                <span id="zoom-level" class="muted small" aria-live="polite" aria-atomic="true">100%</span>
+                <button id="zoom-in" type="button" class="button compact" aria-label="Zoom in" title="Zoom in">+</button>
+                <button id="zoom-fit" type="button" class="button compact" title="Fit the whole remote screen in the viewer">Fit</button>
+                <button id="pin" type="button" class="button compact" aria-pressed="false">Pin area</button>
+              </div>
+              <div class="session-actions">
+                <button id="remote-keyboard" class="button compact" type="button" aria-haspopup="dialog" hidden>Keyboard</button>
+                <button id="fullscreen" class="button compact" type="button">Full screen</button>
+                <button id="disconnect" class="button compact" type="button">Disconnect</button>
+              </div>
+            </div>
           </header>
+          <p id="fullscreen-error" class="error session-error" role="alert"></p>
           <div id="viewport" class="viewport">
             <div id="empty-view" class="empty-view">
               <div class="monitor-mark" aria-hidden="true"><i></i><i></i><i></i></div>
@@ -41,14 +65,15 @@
             </div>
             <div id="waiting" class="waiting" role="status" hidden></div>
           </div>
-          <footer id="session-tools" class="session-tools" hidden>
-            <div class="tools"><button id="zoom-out" type="button" class="button compact" aria-label="Zoom out">−</button><button id="zoom-in" type="button" class="button compact" aria-label="Zoom in">+</button><button id="zoom-fit" type="button" class="button compact">Fit</button><button id="pin" type="button" class="button compact" aria-pressed="false">Pin area</button></div>
-            <div class="session-options">
-              <label id="viewer-display-field" hidden>Display <select id="viewer-display" class="button" disabled></select></label>
-              <label><input id="show-remote-pointer" type="checkbox" checked /> Show remote pointer</label>
-              <span id="route" class="muted small" aria-live="polite"></span>
-            </div>
-          </footer>
+          <dialog id="keyboard-dialog" aria-labelledby="keyboard-title">
+            <h2 id="keyboard-title">Remote keyboard</h2>
+            <p>Click the remote screen or select Focus remote screen to send keystrokes to the PC.</p>
+            <p id="keyboard-release">Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Esc</kbd> to return keyboard control to Rill.</p>
+            <form class="dialog-actions" method="dialog">
+              <button class="button" type="submit">Close</button>
+              <button id="focus-remote" class="button primary" type="button">Focus remote screen</button>
+            </form>
+          </dialog>
         </section>
       </section>
       <section id="host-panel" class="host-page" hidden>
