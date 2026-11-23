@@ -150,6 +150,7 @@ function showWarning(message: string): void {
 
 function freshPicture(): void {
   currentPicture = performance.now();
+  session?.pictureDisplayed();
   show("waiting", false);
   show("surface", true);
   const permission = activeRemote?.role === "control" ? "Full control" : "View only";

@@ -144,6 +144,9 @@ internal class Session(
     private var activated = false
     private var compactFocus = false
     private var viewportReceipt = 0
+    private enum class Recovery { Initial, Playing, Waiting, Redialed }
+    private var recovery = Recovery.Initial
+    private var recoveryDeadline: Long? = null
     private val ticker: Job
 
     init {
@@ -153,6 +156,13 @@ internal class Session(
             while (!closed) {
                 paths.forEach { it.tick() }
                 select()
+                val deadline = recoveryDeadline
+                if (deadline != null && now() >= deadline) active?.let { path ->
+                    recovery = Recovery.Redialed
+                    path.reset()
+                    switch(null)
+                    select()
+                }
                 if (now() >= nextFeedback) {
                     nextFeedback = now() + 850
                     active?.let { path ->
@@ -181,6 +191,11 @@ internal class Session(
     fun input(event: String, fields: JSONObject): Boolean = sendInput(event, fields) != null
 
     fun sendText(text: String): Int? = sendInput("text", JSONObject().put("text", text))
+
+    fun pictureDisplayed() {
+        recovery = Recovery.Playing
+        recoveryDeadline = null
+    }
 
     private fun sendInput(event: String, fields: JSONObject): Int? {
         if (!host.canControl || closed) return null
@@ -324,6 +339,8 @@ internal class Session(
         // The host expires an unreachable lease without queuing a control message on the old path.
         active?.takeIf { it.viable() }?.send("control", message("deactivate"))
         active = path
+        recoveryDeadline = null
+        if (recovery == Recovery.Playing) recovery = Recovery.Waiting
         displayCatalog = null
         lastDisplayRevision = null
         listener.displays(null)
@@ -380,6 +397,7 @@ internal class Session(
             }
             "waiting" -> if (path == active) {
                 current = null
+                recoveryDeadline = null
                 clearDetail(keepDisplayed = true)
                 listener.warning("Waiting for the host display…")
             }
@@ -391,6 +409,7 @@ internal class Session(
                 listener.textResult(data.getInt("serial"), data.getBoolean("applied"))
             }
             "status" -> if (path == active) {
+                if (recovery == Recovery.Waiting && recoveryDeadline == null) recoveryDeadline = now() + 4000
                 tileCache = data.optBoolean("tile_cache", false)
                 pipeline = data.optBoolean("detail_pipeline", false)
                 compactFocus = data.optBoolean("compact_focus", false)

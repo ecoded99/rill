@@ -232,6 +232,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
     fun videoDisplayed(source: VideoTrack?) {
         if (source !== track || !displayReady || picture?.mode != "video" || path == null) return
         lastFrame = SystemClock.elapsedRealtime()
+        session?.pictureDisplayed()
         if (warning.isNotEmpty() || showBitmap) {
             if (showBitmap) clearDetail()
             showBitmap = false
@@ -275,6 +276,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         showBitmap = true
         warning = ""
         lastFrame = SystemClock.elapsedRealtime()
+        session?.pictureDisplayed()
     }
     override fun detail(tile: DetailTile) {
         val width = picture?.sourceWidth ?: return

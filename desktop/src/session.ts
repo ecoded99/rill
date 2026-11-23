@@ -41,6 +41,8 @@ export class RemoteSession {
   private revision = 0;
   private displayCatalog: DisplayCatalog | null = null;
   private sentVideoViewport: [number, number] | null = null;
+  private recovery: "initial" | "playing" | "waiting" | "redialed" = "initial";
+  private recoveryDeadline: number | null = null;
 
   constructor(private host: Remote, private events: SessionEvents) {
     this.paths = host.routes.map(route => new Path(host, route, this));
@@ -76,6 +78,11 @@ export class RemoteSession {
     this.active?.send("control", { type: "focus", ...this.focus });
   }
 
+  pictureDisplayed(): void {
+    this.recovery = "playing";
+    this.recoveryDeadline = null;
+  }
+
   onMessage(path: Path, message: string | ArrayBuffer): void {
     if (typeof message === "string") {
       const value = JSON.parse(message);
@@ -93,10 +100,12 @@ export class RemoteSession {
         this.revision = value.revision;
         this.events.status(value as Status);
         this.reportVideoViewport();
+        if (this.recovery === "waiting") this.recoveryDeadline ??= performance.now() + 4000;
       } else if (path === this.active && value.type === "cursor") {
         this.events.cursor(value.generation, value.cursor);
       } else if (path === this.active && value.type === "waiting") {
         this.revision = 0;
+        this.recoveryDeadline = null;
         this.events.warning("Waiting for the host display…");
       }
     } else if (path === this.active) {
@@ -111,6 +120,13 @@ export class RemoteSession {
   private tick(): void {
     for (const path of this.paths) path.ping();
     this.choose();
+    // Control connectivity can recover while the media association stays stalled.
+    // Redial once after the resumed host reports capture but no fresh picture arrives.
+    if (this.active && this.recoveryDeadline !== null && performance.now() >= this.recoveryDeadline) {
+      this.recovery = "redialed";
+      this.active.reset();
+      this.choose();
+    }
     if (this.active) {
       const { rtt, loss } = this.active;
       this.reportVideoViewport();
@@ -157,6 +173,8 @@ export class RemoteSession {
     this.displayCatalog = null;
     this.events.displays(null);
     this.sentVideoViewport = null;
+    this.recoveryDeadline = null;
+    if (this.recovery === "playing") this.recovery = "waiting";
     this.wins = 0;
     this.winner = null;
     this.lastSwitch = performance.now();
@@ -369,7 +387,7 @@ class Path {
     this.losses = this.recent.filter(answer => !answer).length;
   }
 
-  private reset(): void {
+  reset(): void {
     const pc = this.pc;
     this.pc = null;
     this.stream = null;
