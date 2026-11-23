@@ -3417,7 +3417,7 @@ dependencies = [
 
 [[package]]
 name = "rill-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "reqwest 0.12.28",
  "rill-host",
@@ -3433,7 +3433,7 @@ dependencies = [
 
 [[package]]
 name = "rill-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3462,7 +3462,7 @@ dependencies = [
 
 [[package]]
 name = "rill-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "rill-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
