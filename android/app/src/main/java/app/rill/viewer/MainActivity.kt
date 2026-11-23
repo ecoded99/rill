@@ -93,6 +93,7 @@ class MainActivity : ComponentActivity() {
         inputResumed = true
         viewer.remoteInput.setWindowActive(true)
         viewer.remoteInput.setWindowFocus(hasWindowFocus())
+        viewer.setStatsForeground(true)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -103,6 +104,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         inputResumed = false
         viewer.remoteInput.setWindowActive(false)
+        viewer.setStatsForeground(false)
         super.onPause()
     }
 
@@ -141,7 +143,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-class ViewerModel(private val app: Application) : AndroidViewModel(app), SessionListener {
+internal class ViewerModel(private val app: Application) : AndroidViewModel(app), SessionListener {
     private val saved = SavedHosts(app)
     var hosts by mutableStateOf(saved.load())
         private set
@@ -168,12 +170,10 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         private set
     var path by mutableStateOf<Route?>(null)
         private set
-    var roundTrip by mutableIntStateOf(0)
+    internal var stats by mutableStateOf<NerdStats?>(null)
         private set
-    var packetLoss by mutableIntStateOf(0)
-        private set
-    var receivedKbps by mutableStateOf<Int?>(null)
-        private set
+    private var statsRequested = false
+    private var statsForeground = false
     private var engine: RtcEngine? = null
     private var session: Session? = null
     internal val remoteInput = RemoteInput(
@@ -224,6 +224,7 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
     }
 
     fun disconnect() {
+        requestStats(false)
         if (remoteInput.touchpad) remoteInput.changeTouchpad(false) else remoteInput.release()
         remoteInput.changeKeyboard(false)
         session?.close()
@@ -239,7 +240,6 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         showBitmap = false
         lastFrame = 0
         displayReady = false
-        receivedKbps = null
     }
 
     fun focus(viewport: Viewport, settled: Boolean = false) = session?.focus(viewport, settled)
@@ -267,7 +267,6 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         path = route
         lastFrame = 0
         displayReady = false
-        receivedKbps = null
         warning = if (route == null) "Reconnecting · showing the last image" else "Waiting for a fresh image…"
     }
     override fun track(track: VideoTrack?) { this.track = track }
@@ -316,11 +315,23 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         lastFrame = 0
         warning = message
     }
-    override fun diagnostic(rtt: Int, loss: Int, receivedKbps: Int?) {
-        roundTrip = rtt
-        packetLoss = loss
-        this.receivedKbps = receivedKbps
+    internal fun requestStats(visible: Boolean) {
+        statsRequested = visible
+        updateStatsVisibility()
     }
+
+    internal fun setStatsForeground(foreground: Boolean) {
+        statsForeground = foreground
+        updateStatsVisibility()
+    }
+
+    private fun updateStatsVisibility() {
+        val visible = statsRequested && statsForeground
+        session?.setStatsVisible(visible)
+        if (!visible) stats = null
+    }
+
+    override fun stats(info: NerdStats) { stats = info }
     override fun frameAge() = if (picture?.mode == "video" && lastFrame > 0)
         (SystemClock.elapsedRealtime() - lastFrame).coerceAtMost(10_000).toInt() else 0
 
@@ -337,7 +348,13 @@ private val centerSaver = listSaver<Offset, Float>(
 @Composable
 private fun Viewer(model: ViewerModel) {
     var toolsOpen by rememberSaveable { mutableStateOf(true) }
+    var statsOpen by remember { mutableStateOf(false) }
     val input = model.remoteInput
+    val showStats = statsOpen && !input.keyboardOpen && input.keyboard.unconfirmed.isEmpty()
+    DisposableEffect(model, showStats) {
+        model.requestStats(showStats)
+        onDispose { model.requestStats(false) }
+    }
     val ime = WindowInsets.ime
     val imeDensity = LocalDensity.current
     LaunchedEffect(input.keyboardOpen, ime, imeDensity) {
@@ -371,6 +388,7 @@ private fun Viewer(model: ViewerModel) {
     }
     BackHandler {
         if (input.keyboardOpen) input.changeKeyboard(false)
+        else if (statsOpen) statsOpen = false
         else if (model.remoteInput.touchpad && !toolsOpen) toolsOpen = true
         else if (toolsOpen) toolsOpen = false else model.disconnect()
     }
@@ -528,6 +546,10 @@ private fun Viewer(model: ViewerModel) {
         }
         RemoteTextRecovery(input.keyboard,
             Modifier.align(Alignment.TopCenter).padding(top = if (topBar) controlsHeight else 0.dp))
+        if (showStats) NerdStatsPanel(model.stats, { statsOpen = false }, Modifier.align(Alignment.TopEnd)
+            .padding(top = if (topBar) controlsHeight else 0.dp)
+            .safeDrawingPadding().padding(8.dp)
+            .heightIn(max = ((maxHeight - controlsHeight) * .72f).coerceAtLeast(0.dp)))
         if (toolsOpen || input.keyboardOpen) ViewerControls(model, topBar, { toolsOpen = false; input.changeKeyboard(false) },
             Modifier.align(if (topBar) Alignment.TopCenter else Alignment.BottomCenter).fillMaxWidth().height(dockHeight),
             zoom, fillMode, camera.canEnlarge(zoom),
@@ -536,7 +558,8 @@ private fun Viewer(model: ViewerModel) {
                 if (!camera.canEnlarge(zoom)) model.focus(viewport.value, settled = true)
             },
             fit = { reset(false) }, fill = { reset(true) },
-            keyboard = { input.changeKeyboard(!input.keyboardOpen) })
+            keyboard = { input.changeKeyboard(!input.keyboardOpen) },
+            statsOpen = statsOpen, toggleStats = { statsOpen = !statsOpen })
     }
 }
 

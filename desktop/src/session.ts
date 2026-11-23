@@ -1,4 +1,5 @@
 import { request, type Remote, type Route } from "./protocol";
+import { NerdStatsSampler, type NerdStats, type Recovery, type StreamMode } from "./nerd-stats";
 
 export type Status = {
   type: "status"; mode: "video" | "patches"; generation: number;
@@ -18,7 +19,7 @@ export type SessionEvents = {
   cursor(generation: number, position: Status["cursor"]): void;
   patch(data: ArrayBuffer, ack: (id: number) => void): void;
   warning(message: string): void;
-  diagnostic(rtt: number, loss: number): void;
+  stats(info: NerdStats): void;
   age(): number;
   videoViewport(): [number, number] | null;
 };
@@ -41,8 +42,13 @@ export class RemoteSession {
   private revision = 0;
   private displayCatalog: DisplayCatalog | null = null;
   private sentVideoViewport: [number, number] | null = null;
-  private recovery: "initial" | "playing" | "waiting" | "redialed" = "initial";
+  private recovery: Recovery = "initial";
   private recoveryDeadline: number | null = null;
+  private statsSampler: NerdStatsSampler | null = null;
+  private statsPending = false;
+  private nextStatsAt = 0;
+  private streamMode: StreamMode | null = null;
+  private streamGeneration: number | null = null;
 
   constructor(private host: Remote, private events: SessionEvents) {
     this.paths = host.routes.map(route => new Path(host, route, this));
@@ -53,6 +59,7 @@ export class RemoteSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.statsSampler = null;
     clearInterval(this.timer);
     this.active?.send("control", { type: "deactivate" });
     for (const path of this.paths) path.close();
@@ -83,6 +90,55 @@ export class RemoteSession {
     this.recoveryDeadline = null;
   }
 
+  setStatsVisible(visible: boolean): void {
+    if (this.closed || visible === (this.statsSampler !== null)) return;
+    this.statsSampler = visible ? new NerdStatsSampler() : null;
+    if (visible) {
+      this.events.stats(this.statsState());
+      void this.pollStats();
+    }
+  }
+
+  private statsState(): NerdStats {
+    return { mode: this.streamMode, recovery: this.recovery };
+  }
+
+  private setStreamMode(mode: unknown, generation: number | null): void {
+    const next = mode === "video" || mode === "patches" ? mode : null;
+    if (this.streamMode === next && this.streamGeneration === generation) return;
+    this.streamMode = next;
+    this.streamGeneration = generation;
+    if (this.statsSampler) {
+      this.statsSampler.resetVideo();
+      this.events.stats(this.statsState());
+    }
+  }
+
+  private async pollStats(): Promise<void> {
+    const sampler = this.statsSampler;
+    if (!sampler || this.statsPending || performance.now() < this.nextStatsAt) return;
+    this.nextStatsAt = performance.now() + 2500;
+    const path = this.active;
+    const peer = path?.connection;
+    if (!peer) {
+      this.events.stats(this.statsState());
+      return;
+    }
+    const generation = this.streamGeneration;
+    const mode = this.streamMode;
+    const current = () => this.statsSampler === sampler && this.active === path && path.connection === peer &&
+      this.streamGeneration === generation && this.streamMode === mode;
+    this.statsPending = true;
+    try {
+      const report = await peer.getStats();
+      if (current()) this.events.stats(sampler.read(report, this.statsState()));
+    } catch {
+      if (current()) this.events.stats(this.statsState());
+    } finally {
+      this.statsPending = false;
+    }
+  }
+
   onMessage(path: Path, message: string | ArrayBuffer): void {
     if (typeof message === "string") {
       const value = JSON.parse(message);
@@ -98,6 +154,7 @@ export class RemoteSession {
         this.events.displays(this.displayCatalog);
       } else if (path === this.active && value.type === "status") {
         this.revision = value.revision;
+        this.setStreamMode(value.mode, value.generation);
         this.events.status(value as Status);
         this.reportVideoViewport();
         if (this.recovery === "waiting") this.recoveryDeadline ??= performance.now() + 4000;
@@ -106,6 +163,7 @@ export class RemoteSession {
       } else if (path === this.active && value.type === "waiting") {
         this.revision = 0;
         this.recoveryDeadline = null;
+        this.setStreamMode(null, null);
         this.events.warning("Waiting for the host display…");
       }
     } else if (path === this.active) {
@@ -128,13 +186,12 @@ export class RemoteSession {
       this.choose();
     }
     if (this.active) {
-      const { rtt, loss } = this.active;
       this.reportVideoViewport();
       this.active.feedback(this.events.age());
-      this.events.diagnostic(rtt, loss);
     } else if (this.paths.every(path => path.problem)) {
       this.events.warning(this.paths.map(path => path.problem).filter(Boolean)[0] ?? "Looking for the host…");
     }
+    void this.pollStats();
   }
 
   private reportVideoViewport(): void {
@@ -175,6 +232,12 @@ export class RemoteSession {
     this.sentVideoViewport = null;
     this.recoveryDeadline = null;
     if (this.recovery === "playing") this.recovery = "waiting";
+    this.streamMode = null;
+    this.streamGeneration = null;
+    if (this.statsSampler) {
+      this.statsSampler = new NerdStatsSampler();
+      this.events.stats(this.statsState());
+    }
     this.wins = 0;
     this.winner = null;
     this.lastSwitch = performance.now();
@@ -217,6 +280,7 @@ class Path {
 
   constructor(private host: Remote, readonly route: Route, private session: RemoteSession) {}
 
+  get connection(): RTCPeerConnection | null { return this.pc; }
   get loss(): number { return this.losses / Math.max(16, this.recent.length) * 100; }
   get measured(): boolean { return performance.now() - this.measuredAt < 16_000; }
   get viable(): boolean {

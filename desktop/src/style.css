@@ -94,6 +94,19 @@ body:has(.session-fullscreen) :is(.topbar, .sidebar) { visibility: hidden; }
 .remote-pointer { width: 9px; height: 9px; position: absolute; border: 1px solid #ffffff; border-radius: 50%; box-shadow: 0 0 0 1px #17292a; pointer-events: none; transform: translate(-50%, -50%); }
 .surface[data-hide-remote-pointer] > .remote-pointer { display: none; }
 .waiting { position: absolute; right: 16px; left: 16px; bottom: 16px; border: 1px solid #465659; background: #172023ee; padding: 12px 14px; text-align: center; border-radius: 7px; color: #edf3f1; }
+.nerd-stats {
+  position: absolute; z-index: 1; inset-block-start: 8px; inset-inline-end: 8px;
+  width: min(248px, calc(100% - 16px)); max-height: calc(100% - 16px); overflow: auto;
+  padding: 8px 12px 12px; background: var(--surface); border: 1px solid var(--line);
+  border-radius: 8px; font-size: .875rem;
+}
+.nerd-stats:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.nerd-stats-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.nerd-stats h2 { margin: 0; font-size: 1rem; }
+.nerd-stats dl { margin: 8px 0 0; font-variant-numeric: tabular-nums; }
+.nerd-stats dl > div { display: flex; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap; padding-block: 2px; }
+.nerd-stats dt { color: var(--muted); }
+.nerd-stats dd { margin: 0; overflow-wrap: anywhere; }
 .host-page { padding: 32px 34px; overflow-y: auto; height: 100%; max-width: 1080px; margin: 0 auto; }
 .host-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
 .host-top h1 { font-size: 29px; margin-bottom: 5px; }

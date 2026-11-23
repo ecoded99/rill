@@ -9,6 +9,7 @@ import "./style.css";
 import { forgetIdentity, pair, readInvite, type Remote, type Role, type Route } from "./protocol";
 import { RemoteSession, type DisplayCatalog, type DisplayChoice, type Status } from "./session";
 import { bindRemotePointerPreference } from "./viewer-preferences";
+import { statsRows, type NerdStats } from "./nerd-stats";
 
 type HostStatus = {
   name: string; endpoints: Route[]; viewers: number; relay_online: boolean; direct_online: boolean; starts_at_boot: boolean;
@@ -33,6 +34,9 @@ const pairDialog = byId<HTMLDialogElement>("pair-dialog");
 const display = byId<HTMLSelectElement>("display");
 const viewerDisplay = byId<HTMLSelectElement>("viewer-display");
 const viewer = byId("viewer");
+const statsToggle = button("nerd-stats-toggle");
+const statsPanel = byId("nerd-stats");
+const statsValues = byId("nerd-stats-values");
 const surface = byId("surface");
 const waiting = byId("waiting");
 const keyboardDialog = byId<HTMLDialogElement>("keyboard-dialog");
@@ -51,7 +55,6 @@ let status: Status | null = null;
 let displayedSource: string | undefined;
 let displayedRevision: number | undefined;
 let displayCatalog: DisplayCatalog | null = null;
-let route: Route | null = null;
 let currentPicture = 0;
 let overviewId = 0;
 const patchIds = new Map<number, number>();
@@ -60,7 +63,6 @@ let zoom = 1;
 let focus = { x: 0.5, y: 0.5 };
 let pinRequested = false;
 let pinEnabled = false;
-let lastDiagnostics = "";
 let nativeFullscreen = false;
 let fullscreenChanging = false;
 
@@ -152,7 +154,10 @@ function changeTab(hostTab: boolean): void {
     if (active) button(id).setAttribute("aria-current", "page");
     else button(id).removeAttribute("aria-current");
   }
-  if (hostTab) session?.input({ event: "release" });
+  if (hostTab) {
+    session?.input({ event: "release" });
+    setStatsOpen(false);
+  }
 }
 button("connect-tab").onclick = () => changeTab(false);
 button("host-tab").onclick = () => changeTab(true);
@@ -254,6 +259,48 @@ viewerDisplay.onchange = () => {
   viewerDisplay.value = displayCatalog?.selected ?? "";
 };
 
+function renderStats(stats: NerdStats): void {
+  statsRows(stats).forEach(([label, value], index) => {
+    let row = statsValues.children[index] as HTMLElement | undefined;
+    if (!row) {
+      row = document.createElement("div");
+      const term = document.createElement("dt");
+      term.textContent = label;
+      row.append(term, document.createElement("dd"));
+      statsValues.append(row);
+    }
+    row.hidden = value === undefined;
+    const description = row.lastElementChild!;
+    const content = value ?? "";
+    if (description.textContent !== content) description.textContent = content;
+  });
+}
+
+function setStatsOpen(open: boolean): void {
+  statsPanel.hidden = !open;
+  statsToggle.setAttribute("aria-expanded", String(open));
+  if (!open) statsValues.replaceChildren();
+  session?.setStatsVisible(open && !document.hidden);
+}
+
+statsToggle.onclick = () => {
+  const open = statsPanel.hidden;
+  setStatsOpen(open);
+  if (open) statsPanel.focus({ preventScroll: true });
+};
+function dismissStats(): void {
+  setStatsOpen(false);
+  statsToggle.focus();
+}
+button("nerd-stats-close").onclick = dismissStats;
+for (const element of [statsToggle, statsPanel]) element.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !statsPanel.hidden) {
+    event.preventDefault();
+    dismissStats();
+  }
+});
+document.addEventListener("visibilitychange", () => setStatsOpen(!statsPanel.hidden));
+
 function connectTo(peer: Remote): void {
   disconnect();
   changeTab(false);
@@ -268,11 +315,9 @@ function connectTo(peer: Remote): void {
   showWarning("Connecting…");
   session = new RemoteSession(peer, {
     route: next => {
-      route = next;
       status = null;
       displayedRevision = undefined;
       resetPicture();
-      lastDiagnostics = "";
       text("route", next ? routeName(next) : "");
       showWarning(next ? "Waiting for a fresh image…" : "Reconnecting · showing the last image");
     },
@@ -311,16 +356,7 @@ function connectTo(peer: Remote): void {
       resetPicture();
       showWarning(message);
     },
-    diagnostic: (rtt, loss) => {
-      const rate = status?.bitrate;
-      const parts = [route && routeName(route), rtt > 0 && Math.round(rtt) + " ms",
-        rate && Math.round(rate / 1000) + " kbps", loss >= 3 && Math.round(loss) + "% loss"];
-      const diagnostics = parts.filter(Boolean).join(" · ");
-      if (lastDiagnostics !== diagnostics) {
-        text("route", diagnostics);
-        lastDiagnostics = diagnostics;
-      }
-    },
+    stats: renderStats,
     age: () => status?.mode === "video" && currentPicture ? Math.round(performance.now() - currentPicture) : 0,
     videoViewport: () => {
       const { width, height } = (surface.hidden ? viewport : surface).getBoundingClientRect();
@@ -337,6 +373,7 @@ function routeName(peer: Route): string {
 }
 
 function disconnect(): void {
+  setStatsOpen(false);
   session?.close();
   session = null;
   activeRemote = null;
@@ -347,7 +384,6 @@ function disconnect(): void {
   displayedSource = undefined;
   displayedRevision = undefined;
   renderViewerDisplays(null);
-  route = null;
   video.srcObject = null;
   video.hidden = false;
   canvas.hidden = true;

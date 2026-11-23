@@ -34,7 +34,8 @@ private val SelectedText = Color(0xffa2f3d9)
 @Composable
 internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, modifier: Modifier,
                            zoom: Float, atFill: Boolean, canEnlarge: Boolean,
-                           zoomBy: (Float) -> Unit, fit: () -> Unit, fill: () -> Unit, keyboard: () -> Unit) {
+                           zoomBy: (Float) -> Unit, fit: () -> Unit, fill: () -> Unit, keyboard: () -> Unit,
+                           statsOpen: Boolean, toggleStats: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     var monitorMenu by remember { mutableStateOf(false) }
     var touchHelp by rememberSaveable { mutableStateOf(false) }
@@ -97,10 +98,7 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
                         val mode = if (model.remoteInput.touchpad) " · Touchpad" else ""
                         Text("$permission$mode · ${(zoom * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
                         model.path?.let { route ->
-                            val stats = listOfNotNull(route.name, model.roundTrip.takeIf { it > 0 }?.let { "$it ms" },
-                                model.receivedKbps?.let { "$it kbps in" },
-                                model.packetLoss.takeIf { it >= 3 }?.let { "$it% loss" })
-                            Text(stats.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+                            Text(route.name, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                     HorizontalDivider()
@@ -140,6 +138,8 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
                         }
                     }
                     HorizontalDivider()
+                    DropdownMenuItem(text = { Text(if (statsOpen) "Hide nerd stats" else "Show nerd stats") },
+                        onClick = { menu = false; toggleStats() })
                     DropdownMenuItem(text = { Text("Disconnect") }, onClick = { menu = false; model.disconnect() })
                 }
             }

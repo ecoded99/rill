@@ -15,6 +15,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
@@ -24,6 +25,7 @@ import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RTCStatsReport
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
@@ -86,7 +88,7 @@ internal interface SessionListener {
     fun clearDetail()
     fun removeDetail(key: Int)
     fun warning(message: String)
-    fun diagnostic(rtt: Int, loss: Int, receivedKbps: Int?)
+    fun stats(info: NerdStats)
     fun frameAge(): Int
 }
 
@@ -145,9 +147,11 @@ internal class Session(
     private var activated = false
     private var compactFocus = false
     private var viewportReceipt = 0
-    private enum class Recovery { Initial, Playing, Waiting, Redialed }
     private var recovery = Recovery.Initial
     private var recoveryDeadline: Long? = null
+    private var statsSampler: NerdStatsSampler? = null
+    private var statsJob: Job? = null
+    private var nextStatsAt = 0L
     private val ticker: Job
 
     init {
@@ -168,9 +172,8 @@ internal class Session(
                     nextFeedback = now() + 850
                     active?.let { path ->
                         path.feedback(listener.frameAge())
-                        path.sampleTraffic()
-                        listener.diagnostic(path.rtt.roundToInt(), path.loss().roundToInt(), path.receivedKbps)
                     }
+                    pollStats()
                 }
                 if (active == null && paths.all { it.error.isNotEmpty() }) listener.warning(paths.first().error)
                 delay(250)
@@ -181,6 +184,8 @@ internal class Session(
     fun close() {
         if (closed) return
         closed = true
+        statsSampler = null
+        statsJob?.cancel()
         runCatching { connectivity.unregisterNetworkCallback(callback) }
         ticker.cancel()
         focusUpdate?.cancel()
@@ -197,6 +202,52 @@ internal class Session(
     fun pictureDisplayed() {
         recovery = Recovery.Playing
         recoveryDeadline = null
+    }
+
+    fun setStatsVisible(visible: Boolean) {
+        if (closed || visible == (statsSampler != null)) return
+        statsSampler = if (visible) NerdStatsSampler() else null
+        if (visible) {
+            listener.stats(statsState())
+            pollStats()
+        } else statsJob?.cancel()
+    }
+
+    private fun statsState() = NerdStats(current?.mode?.takeIf { it == "video" || it == "patches" }, recovery)
+
+    private fun refreshStatsMode() {
+        statsSampler?.let {
+            it.resetVideo()
+            listener.stats(statsState())
+        }
+    }
+
+    private fun pollStats() {
+        val sampler = statsSampler ?: return
+        if (statsJob?.isActive == true || now() < nextStatsAt) return
+        nextStatsAt = now() + 2500
+        val path = active
+        val peer = path?.connection
+        if (peer == null) {
+            listener.stats(statsState())
+            return
+        }
+        val generation = current?.generation
+        val mode = current?.mode
+        statsJob = scope.launch {
+            val report = withTimeoutOrNull(2000) {
+                suspendCancellableCoroutine<RTCStatsReport?> { continuation ->
+                    try {
+                        peer.getStats { continuation.resume(it) }
+                    } catch (_: IllegalStateException) {
+                        continuation.resume(null)
+                    }
+                }
+            }
+            if (statsSampler === sampler && active === path && path.connection === peer &&
+                current?.generation == generation && current?.mode == mode
+            ) listener.stats(report?.let { sampler.read(it, statsState()) } ?: statsState())
+        }
     }
 
     private fun sendInput(event: String, fields: JSONObject, orderedMove: Boolean = false): Int? {
@@ -355,6 +406,11 @@ internal class Session(
         pipeline = false
         keepsViewLease = false
         current = null
+        if (statsSampler != null) {
+            statsJob?.cancel()
+            statsSampler = NerdStatsSampler()
+            listener.stats(statsState())
+        }
         working = null
         overviewId = 0
         baseId = 0
@@ -399,8 +455,10 @@ internal class Session(
                 }
             }
             "waiting" -> if (path == active) {
+                val hadPicture = current != null
                 current = null
                 recoveryDeadline = null
+                if (hadPicture) refreshStatsMode()
                 clearDetail(keepDisplayed = true)
                 listener.warning("Waiting for the host display…")
             }
@@ -455,6 +513,7 @@ internal class Session(
                     inputRevision = data.optInt("revision"), textInput = data.optBoolean("text_input"),
                     display = display, holdVideo = holdVideo, orderedDrag = data.optBoolean("ordered_drag"))
                 current = picture
+                if (newGeneration || previous?.mode != mode) refreshStatsMode()
                 listener.picture(picture)
                 if (!newGeneration && previous?.holdVideo == true && !holdVideo) publishPatch()
             }
@@ -804,7 +863,6 @@ internal class Session(
         listener.picture(updated)
     }
     private data class BandwidthProbe(val id: Int, val sent: Long, var first: Long = 0)
-    private data class TrafficSample(val transport: String, val timeUs: Double, val bytes: Long)
 
     private inner class Path(private val host: Remote, val route: Route) {
         var error = ""
@@ -827,36 +885,10 @@ internal class Session(
         private var measuredAt = 0L
         private var small = 0.0
         private var big = 0.0
-        private var lastTraffic: TrafficSample? = null
-        private var nextTraffic = 0L
         private var nextProbe = 0L
         private var lastCapacityProbe = 0L
         private var feedbackSequence = 0
-        var receivedKbps: Int? = null
-            private set
-
-        fun sampleTraffic() {
-            val peer = pc ?: return
-            val time = now()
-            if (time < nextTraffic) return
-            nextTraffic = time + 950
-            peer.getStats { report ->
-                val transport = report.statsMap.values.firstOrNull { it.type == "transport" } ?: return@getStats
-                val bytes = (transport.members["bytesReceived"] as? Number)?.toLong() ?: return@getStats
-                val current = TrafficSample(transport.id, transport.timestampUs, bytes)
-                scope.launch {
-                    if (closed || peer != pc || active !== this@Path) return@launch
-                    val previous = lastTraffic
-                    lastTraffic = current
-                    if (previous != null && previous.transport == current.transport &&
-                        current.timeUs > previous.timeUs && current.bytes >= previous.bytes
-                    ) {
-                        receivedKbps = ((current.bytes - previous.bytes) * 8000.0 /
-                            (current.timeUs - previous.timeUs)).roundToInt()
-                    }
-                }
-            }
-        }
+        val connection get() = pc
 
         fun loss() = recent.count { !it } * 100.0 / max(16, recent.size)
         fun measured() = measuredAt > 0 && now() - measuredAt < 16_000
@@ -978,11 +1010,8 @@ internal class Session(
             pending.clear()
             bandwidthProbe = null
             measuredAt = 0
-            lastTraffic = null
-            nextTraffic = 0
             nextProbe = 0
             lastCapacityProbe = 0
-            receivedKbps = null
             recent.clear()
             heard = 0
             samples = 0

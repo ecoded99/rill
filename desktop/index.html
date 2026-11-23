@@ -46,6 +46,7 @@
               <div class="session-actions">
                 <button id="remote-keyboard" class="button compact" type="button" aria-haspopup="dialog" hidden>Keyboard</button>
                 <button id="fullscreen" class="button compact" type="button">Full screen</button>
+                <button id="nerd-stats-toggle" class="button compact" type="button" aria-expanded="false" aria-controls="nerd-stats">Nerd stats</button>
                 <button id="disconnect" class="button compact" type="button">Disconnect</button>
               </div>
             </div>
@@ -64,6 +65,13 @@
               <span id="cursor" class="remote-pointer" aria-hidden="true" hidden></span>
             </div>
             <div id="waiting" class="waiting" role="status" hidden></div>
+            <section id="nerd-stats" class="nerd-stats" aria-labelledby="nerd-stats-title" tabindex="0" hidden>
+              <div class="nerd-stats-header">
+                <h2 id="nerd-stats-title">Nerd stats</h2>
+                <button id="nerd-stats-close" class="button compact" type="button" aria-label="Close nerd stats">Close</button>
+              </div>
+              <dl id="nerd-stats-values"></dl>
+            </section>
           </div>
           <dialog id="keyboard-dialog" aria-labelledby="keyboard-title">
             <h2 id="keyboard-title">Remote keyboard</h2>
