@@ -875,13 +875,17 @@ async fn run_peer(
                         }
                     }
                     ClientMessage::VideoViewport { size } if channel == Channel::Control && device.role == Role::View => {
-                        if size.iter().all(|value| (1..=65_536).contains(value)) && desktop_viewport != Some(size) {
-                            desktop_viewport = Some(size);
-                            set_sender(&sender, configured, device.role, desktop_viewport);
-                            next_frame = Instant::now();
-                            last_content = None;
-                            last_present = None;
+                        if size.iter().any(|value| !(1..=65_536).contains(value)) {
+                            continue;
                         }
+                        let (legacy_limit, _, _) = Profile::Full.settings(Role::View);
+                        let wide_viewport = (size[0].max(size[1]) > legacy_limit).then_some(size);
+                        if desktop_viewport == wide_viewport { continue; }
+                        desktop_viewport = wide_viewport;
+                        set_sender(&sender, configured, device.role, desktop_viewport);
+                        next_frame = Instant::now();
+                        last_content = None;
+                        last_present = None;
                     }
                     ClientMessage::Ping { id, bytes, bandwidth_probe } if channel == Channel::Fast => {
                         signal = Instant::now();
@@ -1211,6 +1215,7 @@ async fn run_peer(
                 }
                 if now < next_frame { continue; }
                 let (max_width, fps, _) = video_settings(configured, device.role, desktop_viewport);
+                let desktop_fit = desktop_viewport.filter(|_| configured == Profile::Full);
                 let focus = pinned.or_else(|| last_activity.filter(|(_, since)| since.elapsed() <= Duration::from_secs(2)).map(|value| value.0))
                     .or(frame.cursor).or(frame.activity).unwrap_or((0.5, 0.5));
                 if configured == Profile::Patches {
@@ -1272,7 +1277,7 @@ async fn run_peer(
                             } else {
                                 [pinned_region.or_else(|| (configured == Profile::Economy).then(|| Region::around(focus, 0.2, 0.2))), None, None]
                             };
-                            video.capture_frame(&to_video(&frame, max_width, &regions, detail_request, desktop_viewport, &mut rgba));
+                            video.capture_frame(&to_video(&frame, max_width, &regions, detail_request, desktop_fit, &mut rgba));
                             last_content = content;
                             last_video = Some(now);
                         }
