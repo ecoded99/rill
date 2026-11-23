@@ -120,7 +120,7 @@ class Phone:
     def launch(self):
         self.run("shell", "am", "start", "-W", "-n", PACKAGE + "/.MainActivity")
 
-    def connect(self, invitation=None):
+    def connect(self, invitation=None, wait_for_picture=True):
         if invitation:
             self.test_host = json.loads(base64.urlsafe_b64decode(invitation.split(".")[1] + "==="))["host"]
         for _ in range(2):
@@ -137,7 +137,8 @@ class Phone:
         if "Remote screen" in labels:
             return
         if "Desktop viewer" in labels:
-            wait(lambda: self.find("Remote screen") is not None, 25, "existing session resumes")
+            if wait_for_picture:
+                wait(lambda: self.find("Remote screen") is not None, 25, "existing session resumes")
             return
         choices = [n for n in ui.iter("node") if n.get("resource-id", "").startswith("connect-")]
         if self.test_host:
@@ -157,7 +158,8 @@ class Phone:
             self.tap("Pair device")
         else:
             raise RuntimeError("No saved OnePlus test pairing")
-        wait(lambda: self.find("Remote screen") is not None, 25, "fresh connection")
+        if wait_for_picture:
+            wait(lambda: self.find("Remote screen") is not None, 25, "fresh connection")
 
     def sees(self, point, color):
         raw = self.run("exec-out", "screencap", "-p", binary=True)
@@ -830,6 +832,7 @@ def main():
     )
     parser.add_argument("--cap-kbps", type=int, help="Limit the synthetic host's bandwidth estimate in kbps")
     parser.add_argument("--sharpen-link", help="Comma-separated UDP link profiles in kbps (32,128,1000); requires the shaped test host")
+    parser.add_argument("--startup-network", action="store_true", help="Measure cold frames and changes from 8 Mbps to 128, 32, and 1000 kbps")
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--results", type=Path, default=ROOT / ".rill-test/pan-sharpen.json")
     parser.add_argument("--resume", action="store_true", help="Skip completed rate/trial pairs in --results")
@@ -838,6 +841,8 @@ def main():
     parser.add_argument("--dense-text", action="store_true", help="Add dense text panels to a reading test")
     parser.add_argument("--reading-edges", action="store_true", help="Measure four peripheral detail targets after zooming on the 32 kbps profile")
     args = parser.parse_args()
+    if args.startup_network and (args.existing or args.sharpen_link or args.cap_kbps is not None or args.trials < 1):
+        parser.error("--startup-network requires its own shaped host and at least one trial")
     if args.dense_text and not args.reading_edges:
         args.read_center = True
     if args.read_center and (not args.sharpen_link or args.reading_edges or args.outage_only or args.pan_only):
@@ -845,7 +850,7 @@ def main():
     if args.reading_edges and args.sharpen_link != "32":
         parser.error("--reading-edges requires --sharpen-link 32")
     if args.host is None:
-        binary = "rill-shaped-oneplus.exe" if args.sharpen_link else "rill-host.exe"
+        binary = "rill-shaped-oneplus.exe" if args.sharpen_link or args.startup_network else "rill-host.exe"
         args.host = ROOT / "target/release" / binary
     if args.outage_only and args.sharpen_link != "128":
         parser.error("--outage-only requires --sharpen-link 128")
@@ -877,15 +882,18 @@ def main():
     if any(mapping in line.split() for line in phone.run("reverse", "--list").splitlines()):
         raise RuntimeError(f"Test port {port} already has a reverse mapping")
     card_image("#161616")
-    fixture_env = dict(os.environ, RILL_SYNTHETIC_FRAME=str(FRAME_PATH), RUST_LOG="rill_host::patches=trace")
+    test_log = "rill_host::patches=trace"
+    if args.startup_network:
+        test_log += ",rill_oneplus_lab=trace"
+    fixture_env = dict(os.environ, RILL_SYNTHETIC_FRAME=str(FRAME_PATH), RUST_LOG=test_log)
     phone.run("reverse", "--no-rebind", mapping, mapping)
     host = None
     link = None
     session_opened = False
     try:
-        if args.sharpen_link:
+        if args.sharpen_link or args.startup_network:
             from oneplus_sharpen import ShapedLink, benchmark, recovery, check_reading_edges
-            rates = [int(value) for value in args.sharpen_link.split(",")]
+            rates = [int(value) for value in args.sharpen_link.split(",")] if args.sharpen_link else []
             if any(rate not in (32, 128, 1000) for rate in rates):
                 parser.error("Supported UDP profiles are 32, 128 and 1000 kbps")
             link = ShapedLink(ROOT, phone, HOST_FLAGS)
@@ -908,9 +916,17 @@ def main():
         encoded = deque(maxlen=256)
         reading_updates = deque(maxlen=256)
         viewport_updates = deque(maxlen=32)
+        startup_events = deque(maxlen=1000)
 
         def drain(output):
             for line in output:
+                if "rill_oneplus_lab" in line:
+                    at = time.monotonic()
+                    plain = re.sub(r"\x1b\[[0-9;]*m", "", line)
+                    kind = re.search(r"\blab (activation|status|video submitted)\b", plain)
+                    if kind:
+                        numbers = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", plain)}
+                        startup_events.append(dict(numbers, kind=kind[1], at=at))
                 if any(event in line for event in ("viewer sampling", "detail encoded", "reading strip", "viewport received")):
                     plain = re.sub(r"\x1b\[[0-9;]*m", "", line)
                     if "viewer sampling" in line:
@@ -927,6 +943,11 @@ def main():
                     events.append(event)
 
         threading.Thread(target=drain, args=(host.stdout,), daemon=True).start()
+        if args.startup_network:
+            from oneplus_startup import run
+            session_opened = True
+            run(phone, code, link, startup_events, publish, args.results, args.trials, PACKAGE)
+            return
         phone.run("shell", "am", "force-stop", PACKAGE)
         phone.connect(code)
         session_opened = True

@@ -68,7 +68,9 @@ export class RemoteSession {
         path.pong(value.id, value.padding?.length ?? 0);
         this.choose();
       } else if (value.type === "bandwidth_probe") {
-        path.measureBandwidth(value.id, value.part, value.padding?.length ?? 0);
+        if (path.measureBandwidth(value.id, value.part, value.padding?.length ?? 0)) {
+          path.feedback(path === this.active ? this.events.age() : 0);
+        }
       } else if (path === this.active && value.type === "status") {
         this.revision = value.revision;
         this.events.status(value as Status);
@@ -91,9 +93,8 @@ export class RemoteSession {
     for (const path of this.paths) path.ping();
     this.choose();
     if (this.active) {
-      const age = this.events.age();
-      const { bitrate, rtt, loss, measured } = this.active;
-      this.active.send("fast", { type: "feedback", bitrate: Math.round(bitrate), measured, rtt: Math.round(rtt), loss, age });
+      const { rtt, loss } = this.active;
+      this.active.feedback(this.events.age());
       this.events.diagnostic(rtt, loss);
     } else if (this.paths.every(path => path.problem)) {
       this.events.warning(this.paths.map(path => path.problem).filter(Boolean)[0] ?? "Looking for the host…");
@@ -144,6 +145,8 @@ class Path {
   private pending = new Map<number, Probe>();
   private bandwidthProbe: BandwidthProbe | null = null;
   private measuredAt = -Infinity;
+  private lastCapacityProbe = -Infinity;
+  private feedbackSequence = 0;
   private small = 0;
   private big = 0;
   private last = -Infinity;
@@ -239,9 +242,15 @@ class Path {
     }
   }
 
+  feedback(age: number): void {
+    this.send("fast", { type: "feedback", sequence: ++this.feedbackSequence,
+      bitrate: Math.round(this.bitrate), measured: this.measured,
+      rtt: Math.round(this.rtt), loss: this.loss, age });
+  }
+
   ping(): void {
     const now = performance.now();
-    if (this.stopped || this.opening) return;
+    if (this.stopped) return;
     if (!this.pc) {
       if (now > this.deadline) void this.open();
       return;
@@ -260,9 +269,13 @@ class Path {
       }
     }
     const id = ++this.sequence;
-    const bandwidthProbe = id % 4 === 2;
+    const interval = !this.measured ? 1600 : this.bitrate <= 96_000 ? 3400 : 2400;
+    const bandwidthProbe = now - this.lastCapacityProbe >= interval;
     const bytes = bandwidthProbe ? 940 : 12;
-    if (bandwidthProbe) this.bandwidthProbe = { id, sent: now, first: 0 };
+    if (bandwidthProbe) {
+      this.bandwidthProbe = { id, sent: now, first: 0 };
+      this.lastCapacityProbe = now;
+    }
     this.pending.set(id, { sent: now, bytes });
     this.send("fast", { type: "ping", id, bytes, bandwidth_probe: bandwidthProbe });
   }
@@ -275,6 +288,9 @@ class Path {
     if (this.last > 0 && arrived - this.last >= 2700) {
       this.recent = [];
       this.pending.clear();
+      this.measuredAt = -Infinity;
+      this.lastCapacityProbe = -Infinity;
+      this.rtt = 0;
     }
     this.last = arrived;
     this.samples++;
@@ -289,10 +305,10 @@ class Path {
     }
   }
 
-  measureBandwidth(id: number, part: number, bytes: number): void {
+  measureBandwidth(id: number, part: number, bytes: number): boolean {
     const probe = this.bandwidthProbe;
     const now = performance.now();
-    if (probe?.id !== id || now - probe.sent > 2400 || bytes !== 760) return;
+    if (probe?.id !== id || now - probe.sent > 2400 || bytes !== 760) return false;
     if (part === 0) {
       probe.first = now;
     } else if (part === 1 && probe.first) {
@@ -300,7 +316,9 @@ class Path {
       this.bitrate = this.measured && estimate > this.bitrate ? (estimate + this.bitrate) / 2 : estimate;
       this.measuredAt = now;
       this.bandwidthProbe = null;
+      return true;
     }
+    return false;
   }
 
   private probeRate(bytes: number, gap: number): number {
@@ -326,6 +344,7 @@ class Path {
     this.pending.clear();
     this.bandwidthProbe = null;
     this.measuredAt = -Infinity;
+    this.lastCapacityProbe = -Infinity;
     this.last = -Infinity;
     this.lastPing = -Infinity;
     this.samples = 0;

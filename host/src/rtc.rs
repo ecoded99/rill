@@ -7,7 +7,8 @@ use anyhow::{Context, Result, ensure};
 use image::imageops::{FilterType, crop_imm, overlay, resize};
 use libwebrtc::{
     native::yuv_helper::abgr_to_i420, peer_connection_factory::native::PeerConnectionFactoryExt,
-    prelude::*, stats::RtcStats, video_source::native::NativeVideoSource,
+    prelude::*, rtp_parameters::DegradationPreference, stats::RtcStats,
+    video_source::native::NativeVideoSource,
 };
 use rill_protocol::{
     AdaptiveProfile, Device, IceServer as RelayIceServer, Profile, Role, StreamMode, token,
@@ -113,6 +114,8 @@ enum ClientMessage {
         bandwidth_probe: bool,
     },
     Feedback {
+        #[serde(default)]
+        sequence: Option<u32>,
         bitrate: u32,
         #[serde(default)]
         measured: bool,
@@ -212,8 +215,14 @@ impl Rtc {
                 width: 640,
                 height: 360,
             },
-            false,
+            true,
         );
+        // Stop the source's automatic black keepalive before it has a sender. Once
+        // activated, the first frame reaching the viewer must come from the display.
+        video.capture_frame(&VideoFrame::new(
+            VideoRotation::VideoRotation0,
+            I420Buffer::new_black(640, 360),
+        ));
         let track = self
             .factory
             .create_video_track("rill-display", video.clone());
@@ -437,11 +446,51 @@ fn send(channel: &DataChannel, value: Value) {
 
 #[derive(Default)]
 struct Sample {
+    received: Option<Instant>,
+    sequence: Option<u32>,
     bitrate: u32,
     measured: bool,
     rtt: u32,
     loss: f64,
     age: u32,
+}
+
+const UNMEASURED_CAPACITY: u32 = 80_000;
+
+impl Sample {
+    fn fresh(&self, now: Instant) -> bool {
+        self.received.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(3))
+    }
+
+    fn capacity(&self, now: Instant, cap: Option<u32>) -> u32 {
+        let estimate = if self.fresh(now) && self.measured && self.bitrate > 0 {
+            self.bitrate
+        } else if self.bitrate > 0 {
+            // A previous weak estimate is safe for pacing the first patch after an outage.
+            self.bitrate.min(UNMEASURED_CAPACITY)
+        } else {
+            UNMEASURED_CAPACITY
+        };
+        estimate.min(cap.unwrap_or(u32::MAX))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stale_capacity_only_lowers_the_fallback_budget() {
+    let now = Instant::now();
+    let mut sample = Sample {
+        received: Some(now),
+        bitrate: 5_000_000,
+        measured: true,
+        ..Sample::default()
+    };
+    let later = now + Duration::from_secs(3);
+    assert_eq!(sample.capacity(now, None), 5_000_000);
+    assert_eq!(sample.capacity(later, None), UNMEASURED_CAPACITY);
+    sample.bitrate = 32_000;
+    assert_eq!(sample.capacity(later, None), 32_000);
+    assert_eq!(sample.capacity(later, Some(24_000)), 24_000);
 }
 
 #[derive(Default)]
@@ -618,6 +667,9 @@ async fn run_peer(
     let mut signal = Instant::now();
     let mut probe_response = signal.checked_sub(Duration::from_secs(1)).unwrap_or(signal);
     let mut next_stats = signal;
+    let mut startup_deadline = None;
+    let mut feedback_changed = false;
+    let mut video_loss = 0.0_f64;
     let mut next_frame = signal;
     let mut viewport_changed = None::<Instant>;
     let mut settled_viewport = None;
@@ -667,6 +719,12 @@ async fn run_peer(
                         let accepted = rill.leases.lock().unwrap().activate(&device, &id, serial);
                         if accepted {
                             signal = Instant::now();
+                            let probe_wait = if (1..=UNMEASURED_CAPACITY).contains(&feedback.bitrate) {
+                                Duration::ZERO
+                            } else {
+                                Duration::from_millis(450)
+                            };
+                            startup_deadline = Some(signal + probe_wait);
                             // The viewer discards its decode base when it selects a route,
                             // including a previously active peer after a short downlink outage.
                             geometry = None;
@@ -702,9 +760,14 @@ async fn run_peer(
                             }
                         }
                     }
-                    ClientMessage::Feedback { bitrate, measured, rtt, loss, age } if channel == Channel::Fast => {
-                        feedback = Sample { bitrate: bitrate.min(8_000_000), measured, rtt: rtt.min(10_000),
+                    ClientMessage::Feedback { sequence, bitrate, measured, rtt, loss, age } if channel == Channel::Fast => {
+                        if sequence.zip(feedback.sequence).is_some_and(|(new, last)| new <= last) {
+                            continue;
+                        }
+                        feedback = Sample { received: Some(Instant::now()), sequence,
+                            bitrate: bitrate.min(8_000_000), measured, rtt: rtt.min(10_000),
                             loss: loss.clamp(0.0, 100.0), age: age.min(10_000) };
+                        feedback_changed = true;
                     }
                     ClientMessage::Focus { x, y, pinned: enabled, detail } if channel == Channel::Control || compact => {
                         if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
@@ -804,15 +867,28 @@ async fn run_peer(
                     }
                 }
                 if !active { continue; }
-                if now >= next_stats {
+                let buffered = channels.pixels.buffered_amount() as usize;
+                if let Some(deadline) = startup_deadline {
+                    if !(feedback.fresh(now) && feedback.measured) && now < deadline { continue; }
+                    startup_deadline = None;
+                    bitrate = feedback.capacity(now, rill.cap_bps);
+                    profile.start(bitrate, feedback.loss, feedback.rtt);
+                    feedback_changed = false;
+                    video_loss = 0.0;
                     next_stats = now + Duration::from_secs(1);
-                    // The encoder's estimate can retain the last video rate while patches are active.
+                } else if now >= next_stats {
+                    next_stats = now + Duration::from_secs(1);
                     let current_video = video_since.is_some_and(|since| now.duration_since(since) >= Duration::from_secs(3));
-                    bitrate = sample(&pc, &mut feedback, current_video).await;
-                    if let Some(cap) = rill.cap_bps { bitrate = bitrate.min(cap); }
-                    let buffered = channels.pixels.buffered_amount() as usize;
-                    if feedback.loss >= 5.0 || buffered > 3500 { patches.back_off(); }
-                    profile.update(bitrate, feedback.loss, feedback.rtt.max(feedback.age), buffered);
+                    video_loss = if current_video { sample_video_loss(&pc).await } else { 0.0 };
+                    bitrate = feedback.capacity(now, rill.cap_bps);
+                    let loss = feedback.loss.max(video_loss);
+                    if loss >= 5.0 || buffered > 3500 { patches.back_off(); }
+                    profile.update(bitrate, loss, feedback.rtt.max(feedback.age), buffered);
+                    feedback_changed = false;
+                } else if feedback_changed {
+                    bitrate = feedback.capacity(now, rill.cap_bps);
+                    profile.back_off(bitrate, feedback.loss.max(video_loss), feedback.rtt.max(feedback.age), buffered);
+                    feedback_changed = false;
                 }
                 let captured = rill.screen.frames.borrow().clone();
                 let current = captured.filter(|frame| frame.captured.elapsed() < Duration::from_secs(2));
@@ -834,7 +910,9 @@ async fn run_peer(
                 let detailed_viewport = detail_request.filter(|request| request.retain && request.zoomed).map(DetailRequest::viewport);
                 let moving = quick_updates && motion.needs_video(&frame, now, detailed_viewport);
                 let copying = moving && detail_request.is_some_and(|r| r.pipeline && r.cache) && patches.move_hinted(&frame);
-                let desired = if quick_updates && (!moving || copying) { Profile::Patches } else { profile.current };
+                let unzoomed_video = quick_updates && profile.current >= Profile::Balanced
+                    && pinned.is_none() && !detail_request.is_some_and(|view| view.zoomed);
+                let desired = if quick_updates && !unzoomed_video && (!moving || copying) { Profile::Patches } else { profile.current };
                 let mode_changed = configured != desired;
                 let fresh_geometry = geometry != Some(frame.geometry);
                 if fresh_geometry || mode_changed {
@@ -848,6 +926,17 @@ async fn run_peer(
                     next_cursor = now;
                     if mode_changed {
                         video_since = (desired != Profile::Patches).then_some(now);
+                        video_loss = 0.0;
+                    }
+                    if desired > configured {
+                        let (_, _, maximum) = desired.settings(device.role);
+                        // Seed WebRTC's independent startup estimate from the measured link.
+                        // Keep its floor unset so it can still react to congestion.
+                        let start = (bitrate * 4 / 5).min(maximum);
+                        let _ = pc.set_bitrate(BitrateSettings {
+                            start_bitrate_bps: Some(u64::from(start)),
+                            ..Default::default()
+                        });
                     }
                     configured = desired;
                     set_sender(&sender, configured, device.role);
@@ -935,6 +1024,8 @@ async fn run_peer(
                             let zoomed_view = detail_request.filter(|r| r.zoomed && r.rendered().is_some());
                             let regions = if let Some(view) = zoomed_view {
                                 [Some(view.viewport()), None, None]
+                            } else if unzoomed_video {
+                                [None; 3]
                             } else if device.role == Role::View {
                                 [detail_request.filter(|request| request.zoomed).map(DetailRequest::viewport).or(pinned_region),
                                     frame.focused_window, frame.mouse_radius()]
@@ -961,6 +1052,7 @@ async fn run_peer(
 
 fn set_sender(sender: &RtpSender, profile: Profile, role: Role) {
     let mut params = sender.parameters();
+    params.set_degradation_preference(DegradationPreference::MaintainResolution);
     let (_, fps, rate) = profile.settings(role);
     for encoding in &mut params.encodings {
         encoding.active = profile != Profile::Patches;
@@ -970,45 +1062,18 @@ fn set_sender(sender: &RtpSender, profile: Profile, role: Role) {
     let _ = sender.set_parameters(params);
 }
 
-async fn sample(pc: &PeerConnection, feedback: &mut Sample, sending_video: bool) -> u32 {
-    let mut estimate = None;
+async fn sample_video_loss(pc: &PeerConnection) -> f64 {
+    // The sender's bandwidth estimate depends on the current media profile and can
+    // stay low on quiet screens. Capacity comes from the viewer's data-channel probes.
+    let mut loss = 0.0_f64;
     if let Ok(stats) = pc.get_stats().await {
-        let selected = stats.iter().find_map(|stat| match stat {
-            RtcStats::Transport(transport) => {
-                Some(transport.transport.selected_candidate_pair_id.as_str())
-            }
-            _ => None,
-        });
         for stat in &stats {
-            match stat {
-                RtcStats::CandidatePair(pair) if selected == Some(pair.rtc.id.as_str()) => {
-                    let data = &pair.candidate_pair;
-                    if sending_video && data.available_outgoing_bitrate > 0.0 {
-                        estimate = Some(data.available_outgoing_bitrate as u32);
-                    }
-                    if data.current_round_trip_time > 0.0 {
-                        feedback.rtt = (data.current_round_trip_time * 1000.0) as u32;
-                    }
-                }
-                RtcStats::RemoteInboundRtp(report) if sending_video => {
-                    feedback.loss = feedback
-                        .loss
-                        .max(report.remote_inbound.fraction_lost * 100.0);
-                }
-                _ => {}
+            if let RtcStats::RemoteInboundRtp(report) = stat {
+                loss = loss.max(report.remote_inbound.fraction_lost * 100.0);
             }
         }
     }
-    let available = estimate.unwrap_or(if feedback.bitrate > 0 {
-        feedback.bitrate
-    } else {
-        300_000
-    });
-    if (feedback.measured || feedback.rtt >= 420) && feedback.bitrate > 0 {
-        available.min(feedback.bitrate)
-    } else {
-        available
-    }
+    loss
 }
 
 fn to_video(

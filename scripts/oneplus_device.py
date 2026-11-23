@@ -19,10 +19,12 @@ def select_device():
 
     connected = [m.group(1) for m in re.finditer(r"^(\S+)\s+device(?:\s|$)", run("devices", "-l"), re.M)]
     preferred = os.environ.get("RILL_ONEPLUS_TRANSPORT", "auto")
-    if preferred not in ("auto", "wireless"):
-        raise ValueError("RILL_ONEPLUS_TRANSPORT must be auto or wireless")
-    if SERIAL in connected and preferred == "auto":
+    if preferred not in ("auto", "usb", "wireless"):
+        raise ValueError("RILL_ONEPLUS_TRANSPORT must be auto, usb or wireless")
+    if SERIAL in connected and preferred != "wireless":
         transport = SERIAL
+    elif preferred == "usb":
+        raise RuntimeError("The dedicated OnePlus 8 Pro is not available as an authorized USB ADB device.")
     else:
         service = re.search(
             rf"^adb-{SERIAL}-\S+\s+_adb-tls-connect\._tcp\.?\s+(\S+)$", run("mdns", "services"), re.M | re.I

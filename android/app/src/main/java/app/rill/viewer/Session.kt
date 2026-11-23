@@ -146,9 +146,7 @@ internal class Session(
                 if (now() >= nextFeedback) {
                     nextFeedback = now() + 850
                     active?.let { path ->
-                        path.send("fast", message("feedback").put("bitrate", path.bitrate.roundToInt())
-                            .put("measured", path.measured()).put("rtt", path.rtt.roundToInt())
-                            .put("loss", path.loss()).put("age", listener.frameAge()))
+                        path.feedback(listener.frameAge())
                         path.sampleTraffic()
                         listener.diagnostic(path.rtt.roundToInt(), path.loss().roundToInt(), path.receivedKbps)
                     }
@@ -323,8 +321,10 @@ internal class Session(
                 path.pong(data.getInt("id"), data.optString("padding").length)
                 select()
             }
-            "bandwidth_probe" -> path.measureBandwidth(data.getInt("id"), data.getInt("part"),
-                data.optString("padding").length, arrival)
+            "bandwidth_probe" -> if (path.measureBandwidth(data.getInt("id"), data.getInt("part"),
+                data.optString("padding").length, arrival)) {
+                path.feedback(if (path == active) listener.frameAge() else 0)
+            }
             "cursor" -> if (path == active) {
                 val picture = current
                 if (picture?.generation == data.optInt("generation") && newCursor(data)) {
@@ -732,6 +732,7 @@ internal class Session(
         private var nextTraffic = 0L
         private var nextProbe = 0L
         private var lastCapacityProbe = 0L
+        private var feedbackSequence = 0
         var receivedKbps: Int? = null
             private set
 
@@ -761,6 +762,11 @@ internal class Session(
         fun loss() = recent.count { !it } * 100.0 / max(16, recent.size)
         fun measured() = measuredAt > 0 && now() - measuredAt < 16_000
         fun score() = rtt + 32_768_000 / bitrate + loss() * 12
+        fun feedback(age: Int) {
+            send("fast", message("feedback").put("sequence", ++feedbackSequence)
+                .put("bitrate", bitrate.roundToInt()).put("measured", measured())
+                .put("rtt", rtt.roundToInt()).put("loss", loss()).put("age", age))
+        }
         fun viable() = heard > 0 && now() - heard < 2700 && channels["control"]?.state() == DataChannel.State.OPEN
         fun awaitingRecovery() = heard > 0 && now() - heard < 8500 && channels["control"]?.state() == DataChannel.State.OPEN
 
@@ -792,12 +798,13 @@ internal class Session(
             }
             val id = ++sequence
             val probeInterval = when {
-                !busy && samples >= 3 -> 20_000
-                measured() && bitrate <= 96_000 -> 8_000
-                measured() && bitrate <= 180_000 -> 5_200
-                else -> 3_200
+                !measured() -> 1_600
+                this != active -> 10_000
+                bitrate <= 96_000 -> 5_200
+                bitrate <= 180_000 -> 3_600
+                else -> 2_400
             }
-            val requestProbe = time - lastCapacityProbe >= probeInterval
+            val requestProbe = lastCapacityProbe == 0L || time - lastCapacityProbe >= probeInterval
             val size = if (requestProbe) 940 else 12
             if (requestProbe) bandwidthProbe = BandwidthProbe(id, time)
             if (send("fast", message("ping").put("id", id).put("bytes", size).put("bandwidth_probe", requestProbe))) {
@@ -812,6 +819,9 @@ internal class Session(
             if (heard > 0 && arrived - heard >= 2700) {
                 recent.clear()
                 pending.clear()
+                measuredAt = 0
+                lastCapacityProbe = 0
+                rtt = 0.0
             }
             heard = arrived
             samples++
@@ -826,8 +836,8 @@ internal class Session(
             }
         }
 
-        fun measureBandwidth(id: Int, part: Int, bytes: Int, arrival: Long) {
-            val probe = bandwidthProbe?.takeIf { it.id == id && arrival - it.sent <= 2400 && bytes == 760 } ?: return
+        fun measureBandwidth(id: Int, part: Int, bytes: Int, arrival: Long): Boolean {
+            val probe = bandwidthProbe?.takeIf { it.id == id && arrival - it.sent <= 2400 && bytes == 760 } ?: return false
             if (part == 0) {
                 probe.first = arrival
             } else if (part == 1 && probe.first > 0) {
@@ -835,7 +845,9 @@ internal class Session(
                 bitrate = if (measured() && estimate > bitrate) (estimate + bitrate) / 2 else estimate
                 measuredAt = arrival
                 bandwidthProbe = null
+                return true
             }
+            return false
         }
 
         private fun probeRate(bytes: Int, gap: Double) =

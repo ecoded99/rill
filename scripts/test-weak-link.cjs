@@ -1,7 +1,7 @@
 const dgram = require("node:dgram");
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
-const { mkdirSync, mkdtempSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, writeFileSync } = require("node:fs");
 const { join, resolve } = require("node:path");
 const { networkInterfaces } = require("node:os");
 const { setTimeout: pause } = require("node:timers/promises");
@@ -9,10 +9,11 @@ const workspace = resolve(__dirname, "..");
 const { chromium } = require(require.resolve("playwright", { paths: [join(workspace, "desktop")] }));
 
 const suite = process.argv[2] ?? "network";
-if (!["network", "freshness", "permissions"].includes(suite)) {
-  throw Error("Choose network, freshness, or permissions.");
+if (!["network", "freshness", "permissions", "startup", "startup-control"].includes(suite)) {
+  throw Error("Choose network, freshness, permissions, startup, or startup-control.");
 }
-const direct = suite !== "network";
+const startup = suite === "startup" || suite === "startup-control";
+const direct = suite !== "network" && !startup;
 const viewOnly = suite === "permissions";
 const interfaces = Object.values(networkInterfaces()).flat()
   .filter(nic => nic?.family === "IPv4" && !nic.internal && !nic.address.startsWith("169.254."));
@@ -24,6 +25,7 @@ const hostPort = Number(process.env.RILL_TEST_PORT ?? (viewOnly ? 35826 : direct
 if (!Number.isInteger(hostPort) || hostPort < 1024 || hostPort > 65535) throw Error("Invalid test port.");
 const ports = { host: hostPort, web: 5173 };
 const shape = { bps: 128_000, delay: 150, loss: 0.02, down: false, epoch: 0 };
+if (startup) Object.assign(shape, { bps: 8_000_000, delay: 5, loss: 0 });
 let seed = 43195;
 const measurements = { received: 0, sent: 0, ignored: 0, lost: 0, queuedOut: 0, viewerBytes: 0 };
 
@@ -74,14 +76,19 @@ function forward(input, output, target, source, downstream = false) {
   });
 }
 
-function startHost(invite, extra = []) {
+function startHost(invite, extra = [], fixture) {
   const build = process.env.CARGO_TARGET_DIR ?? join(workspace, "target");
   const exe = process.env.RILL_TEST_HOST_EXE ?? join(build, "release", "rill-host.exe");
   const runs = join(workspace, ".rill-test");
   mkdirSync(runs, { recursive: true });
   const state = mkdtempSync(join(runs, "network-"));
+  const env = { ...process.env };
+  if (fixture) {
+    env.RILL_SYNTHETIC_FRAME = join(state, "stripes.webp");
+    writeFileSync(env.RILL_SYNTHETIC_FRAME, Buffer.from(fixture.split(",")[1], "base64"));
+  }
   const host = spawn(exe, ["--synthetic", "--port", String(ports.host), "--state", state, invite, ...extra], {
-    windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
+    env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
   });
   const code = new Promise((done, fail) => {
     const lines = createInterface({ input: host.stdout });
@@ -143,12 +150,12 @@ async function benchmarkLink(page) {
   console.log(JSON.stringify({ actions: actionCount, passed, missed: actionCount - sorted.length,
     median: sorted[Math.ceil(actionCount / 2) - 1], p95: sorted[Math.ceil(actionCount * .95) - 1],
     worst: sorted.at(-1), deliveredKbps: Math.round(deliveredKbps), datagrams: measurements }));
+  const slowedAt = performance.now();
   shape.bps = 32_000;
-  await pause(4000);
-  // The proxy sets the link rate. The client's separate capacity estimate can lag the transition.
-  await patchMode(page, 20_000);
+  await patchMode(page, 20_000, 55);
+  const adaptTo32KbpsMs = Math.round(performance.now() - slowedAt);
   const at32KbpsMs = await clickMarker(page);
-  console.log(JSON.stringify({ at32KbpsMs, route: await page.locator("#route").textContent() }));
+  console.log(JSON.stringify({ adaptTo32KbpsMs, at32KbpsMs, route: await page.locator("#route").textContent() }));
   const peersBeforeOutage = await page.evaluate(() => window.rillLabPeers.length);
   const outageAt = performance.now();
   shape.down = true;
@@ -184,26 +191,68 @@ async function benchmarkLink(page) {
   }
 }
 
+function stripeFixture() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 1920;
+  canvas.height = 1080;
+  const context = canvas.getContext("2d");
+  context.fillStyle = "#222";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.fillStyle = "#ddd";
+  for (let x = 0; x < canvas.width; x += 8) context.fillRect(x, 0, 4, canvas.height);
+  return canvas.toDataURL("image/webp", 1);
+}
+
+function recordFirstPicture() {
+  const waiting = document.getElementById("waiting");
+  const patches = document.getElementById("patch-canvas");
+  const video = document.getElementById("remote-video");
+  const observer = new MutationObserver(() => {
+    if (!window.rillLabActivatedAt || !waiting.hidden || document.getElementById("surface").hidden) return;
+    const isPatch = !patches.hidden;
+    const source = isPatch ? patches : video;
+    const width = isPatch ? patches.width : video.videoWidth;
+    const height = isPatch ? patches.height : video.videoHeight;
+    if (!width || !height) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = 1920;
+    canvas.height = 1;
+    const context = canvas.getContext("2d");
+    context.drawImage(source, 0, Math.floor(height / 2), width, 1, 0, 0, 1920, 1);
+    const pixels = context.getImageData(0, 0, 1920, 1).data;
+    let contrast = 0;
+    for (let x = 64; x < 1856; x += 8) contrast += pixels[(x + 1) * 4] - pixels[(x + 5) * 4];
+    window.rillLabFirstPicture = { mode: isPatch ? "patches" : "video", width, height,
+      contrast: Math.round(contrast / 224), ms: Math.round(performance.now() - window.rillLabActivatedAt) };
+    observer.disconnect();
+  });
+  observer.observe(waiting, { attributes: true, attributeFilter: ["hidden"] });
+}
+
 async function main() {
   const toHost = await boundSocket();
   const toViewer = await boundSocket();
   let hostTarget, viewerTarget;
   forward(toHost, toViewer, () => hostTarget, () => viewerTarget);
   forward(toViewer, toHost, () => viewerTarget, () => hostTarget, true);
-  const local = startHost(viewOnly ? "--view-invite" : "--control-invite", direct ? ["--cap-kbps", "128"] : []);
+  let local;
   let browser;
   try {
-    const invitation = await local.code;
     browser = await chromium.launch({
       channel: "msedge",
+      headless: true,
       args: ["--disable-features=WebRtcHideLocalIpsWithMdns"],
     });
     const page = await browser.newPage();
+    const fixture = startup ? await page.evaluate(stripeFixture) : undefined;
+    local = startHost(viewOnly || suite === "startup" ? "--view-invite" : "--control-invite",
+      direct ? ["--cap-kbps", "128"] : [], fixture);
+    const invitation = await local.code;
     await page.exposeFunction("rillLabEndpoint", (side, real) => {
       if (side === "host") hostTarget = real;
       if (side === "viewer") viewerTarget = real;
     });
-    await page.addInitScript(({ ip, hostPort, viewerPort, direct }) => {
+    await page.addInitScript(({ ip, hostPort, viewerPort, direct, startup }) => {
       const Rtc = window.RTCPeerConnection;
       window.rillLabPeers = [];
       window.rillLabChannels = {};
@@ -227,7 +276,19 @@ async function main() {
         constructor(config) {
           super(config);
           window.rillLabPeers.push(this);
-          this.addEventListener("datachannel", event => { window.rillLabChannels[event.channel.label] = event.channel; });
+          this.addEventListener("datachannel", event => {
+            const channel = event.channel;
+            window.rillLabChannels[channel.label] = channel;
+            if (startup && channel.label === "control") {
+              const send = channel.send.bind(channel);
+              channel.send = data => {
+                if (typeof data === "string" && JSON.parse(data).type === "activate") {
+                  window.rillLabActivatedAt = performance.now();
+                }
+                send(data);
+              };
+            }
+          });
         }
         setRemoteDescription(description) {
           return super.setRemoteDescription({ type: description.type, sdp: rewrite(description.sdp, "host") });
@@ -238,8 +299,9 @@ async function main() {
           return { type: description.type, sdp: rewrite(description.sdp, "viewer") };
         }
       };
-    }, { ip: address, hostPort: toHost.address().port, viewerPort: toViewer.address().port, direct });
+    }, { ip: address, hostPort: toHost.address().port, viewerPort: toViewer.address().port, direct, startup });
     await page.goto("http://127.0.0.1:" + ports.web);
+    if (startup) await page.evaluate(recordFirstPicture);
     await page.locator("#empty-pair").click();
     await page.locator("#pair-code").fill(invitation);
     await page.locator("#confirm-pair").click();
@@ -263,12 +325,27 @@ async function main() {
       }
       return { pairs, ice: window.rillLabPeers.map(peer => [peer.iceConnectionState, peer.connectionState]),
         channels: Object.keys(window.rillLabChannels), route: document.getElementById("route").textContent,
-        status: document.getElementById("remote-status").textContent };
+        status: document.getElementById("remote-status").textContent,
+        pairError: document.getElementById("pair-error").textContent || undefined };
     });
     const throughShim = observed.pairs.some(pair => pair.port === toHost.address().port);
     console.log(JSON.stringify({ attached: !!attached, throughShim, ...observed, datagrams: measurements,
       hostPort: hostTarget?.port, viewerPort: viewerTarget?.port }));
     if (!attached || (!direct && !throughShim)) throw Error("The viewer did not establish the requested media path");
+    if (startup) {
+      await page.waitForFunction(() => window.rillLabFirstPicture, undefined, { timeout: 5000 });
+      const first = await page.evaluate(() => window.rillLabFirstPicture);
+      console.log(JSON.stringify({ first, role: suite === "startup" ? "view" : "control" }));
+      const minimum = suite === "startup" ? 854 : 960;
+      if (first.mode !== "video" || first.width < minimum || first.contrast < 30 || first.ms > 1500) {
+        throw Error("The first visible frame missed the fast-link quality target");
+      }
+      const changedAt = performance.now();
+      Object.assign(shape, { bps: 128_000, delay: 150, loss: 0.02 });
+      await patchMode(page, 12_000, 175);
+      console.log(JSON.stringify({ downshiftToPatchesMs: Math.round(performance.now() - changedAt) }));
+      return;
+    }
     if (viewOnly) {
       await patchMode(page);
       const color = await page.evaluate(marker);
@@ -326,7 +403,7 @@ async function main() {
     shape.down = true;
     shape.epoch++;
     await browser?.close();
-    local.host.kill();
+    local?.host.kill();
     toHost.close();
     toViewer.close();
   }

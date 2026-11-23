@@ -844,7 +844,7 @@ impl Patches {
         // Native refinement has its own budget and still reaches source resolution.
         let preview_limit = if followup {
             (bps as usize / 80).saturating_sub(128).clamp(320, 900)
-        } else if coherent && retaining {
+        } else if retaining || bps < 128_000 {
             (bps as usize / 40)
                 .saturating_sub(180)
                 .clamp(320, MAX_PATCH)
