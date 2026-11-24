@@ -99,6 +99,11 @@ fn service_acl() -> String {
     format!("D:P(A;;GA;;;SY)(A;;GA;;;{TRANSPORT_SID})")
 }
 
+fn helper_pipe_acl() -> String {
+    // The transport verifies the owner as well as relying on the service ACL.
+    format!("O:SY{}", service_acl())
+}
+
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(Some(0)).collect()
 }
@@ -775,6 +780,52 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Security::{ACL, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner};
+
+    #[test]
+    fn helper_pipe_descriptor_sets_system_owner_without_changing_access() {
+        fn descriptor(sddl: &str) -> PSECURITY_DESCRIPTOR {
+            let mut descriptor = null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide(sddl).as_ptr(),
+                    1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            };
+            assert_ne!(ok, 0);
+            descriptor
+        }
+
+        unsafe fn dacl_bytes(descriptor: PSECURITY_DESCRIPTOR) -> Vec<u8> {
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut acl: *mut ACL = null_mut();
+            unsafe {
+                assert_ne!(
+                    GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted),
+                    0
+                );
+                assert_ne!(present, 0);
+                assert!(!acl.is_null());
+                std::slice::from_raw_parts(acl.cast(), usize::from((*acl).AclSize)).to_vec()
+            }
+        }
+
+        let base = descriptor(&service_acl());
+        let helper = descriptor(&helper_pipe_acl());
+        let mut owner = null_mut();
+        let mut defaulted = 0;
+        unsafe {
+            assert_ne!(GetSecurityDescriptorOwner(helper, &mut owner, &mut defaulted), 0);
+            assert!(!owner.is_null());
+            assert_ne!(IsWellKnownSid(owner, WinLocalSystemSid), 0);
+            assert_eq!(dacl_bytes(helper), dacl_bytes(base));
+            LocalFree(helper);
+            LocalFree(base);
+        }
+    }
 
     #[test]
     fn idle_capture_reply_includes_catalog_without_an_image() {
@@ -898,7 +949,7 @@ pub fn run_console_helper() -> Result<()> {
     let screen = Arc::new(Screen::start(false));
     let input_screen = screen.clone();
     thread::spawn(move || serve_input(input_screen));
-    let acl = service_acl();
+    let acl = helper_pipe_acl();
     loop {
         let mut pipe = match server(FRAMES, &acl) {
             Ok(pipe) => pipe,
@@ -960,7 +1011,7 @@ fn display_reply(
 }
 
 fn serve_input(screen: Arc<Screen>) {
-    let acl = service_acl();
+    let acl = helper_pipe_acl();
     loop {
         let mut pipe = match server(INPUT, &acl) {
             Ok(pipe) => pipe,
