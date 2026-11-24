@@ -44,8 +44,8 @@ use windows_service::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-        WAIT_OBJECT_0,
+        CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
     },
     Security::{
         AdjustTokenPrivileges,
@@ -65,6 +65,9 @@ use windows_sys::Win32::{
         PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
     },
     System::{
+        EventLog::{
+            DeregisterEventSource, EVENTLOG_WARNING_TYPE, RegisterEventSourceW, ReportEventW,
+        },
         Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
@@ -76,8 +79,8 @@ use windows_sys::Win32::{
         },
         Threading::{
             CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
-            GetCurrentThreadId, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW,
-            TerminateProcess, WaitForSingleObject,
+            GetCurrentThreadId, GetExitCodeProcess, OpenProcessToken, PROCESS_INFORMATION,
+            STARTUPINFOW, TerminateProcess, WaitForSingleObject,
         },
     },
 };
@@ -585,20 +588,32 @@ impl Drop for OwnedHandle {
 
 fn broker(stop: Arc<AtomicBool>) -> Result<()> {
     let mut process: Option<(u32, OwnedHandle)> = None;
+    let mut last_problem = None;
     while !stop.load(Ordering::Acquire) {
         let console = unsafe { WTSGetActiveConsoleSessionId() };
         if process.as_ref().is_some_and(|(session, handle)| {
             *session != console || unsafe { WaitForSingleObject(handle.0, 0) == WAIT_OBJECT_0 }
         }) {
-            if let Some((_, old)) = process.take() {
+            if let Some((session, old)) = process.take() {
                 unsafe {
-                    TerminateProcess(old.0, 0);
+                    if session == console {
+                        let mut code = 0;
+                        let problem = if GetExitCodeProcess(old.0, &mut code) != 0 {
+                            format!("console helper exited with Windows status 0x{code:08X}")
+                        } else {
+                            format!("could not read console helper exit status: {}", io::Error::last_os_error())
+                        };
+                        report_broker_problem(console, problem, &mut last_problem);
+                    } else {
+                        TerminateProcess(old.0, 0);
+                    }
                 }
             }
         }
         if console != u32::MAX && process.is_none() {
-            if let Ok(handle) = launch_console(console) {
-                process = Some((console, handle));
+            match launch_console(console) {
+                Ok(handle) => process = Some((console, handle)),
+                Err(error) => report_broker_problem(console, format!("{error:#}"), &mut last_problem),
             }
         }
         thread::sleep(Duration::from_millis(800));
@@ -611,8 +626,35 @@ fn broker(stop: Arc<AtomicBool>) -> Result<()> {
     Ok(())
 }
 
+fn report_broker_problem(session: u32, problem: String, last: &mut Option<(u32, String)>) {
+    if last.as_ref().is_some_and(|(previous_session, previous)| {
+        *previous_session == session && *previous == problem
+    }) {
+        return;
+    }
+    let message = wide(format!("Rill console session {session}: {problem}"));
+    *last = Some((session, problem));
+    unsafe {
+        let source = RegisterEventSourceW(null(), wide(BROKER).as_ptr());
+        if !source.is_null() {
+            ReportEventW(
+                source,
+                EVENTLOG_WARNING_TYPE,
+                0,
+                1,
+                null_mut(),
+                1,
+                0,
+                &message.as_ptr(),
+                null(),
+            );
+            DeregisterEventSource(source);
+        }
+    }
+}
+
 fn launch_console(session: u32) -> Result<OwnedHandle> {
-    let executable = std::env::current_exe()?;
+    let executable = std::env::current_exe().context("locate the installed broker executable")?;
     let path = wide(executable.as_os_str());
     let mut arguments = wide(format!("\"{}\" --console-helper", executable.display()));
     let mut desktop = wide(r"WinSta0\Default");
@@ -624,10 +666,10 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
             &mut handle,
         ) == 0
         {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("open the broker process token");
         }
         let owner = OwnedHandle(handle);
-        if !token_is_system(owner.0)? {
+        if !token_is_system(owner.0).context("check the broker token identity")? {
             anyhow::bail!("console broker requires the installed system service");
         }
         let mut privilege = TOKEN_PRIVILEGES {
@@ -640,11 +682,15 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
             &mut privilege.Privileges[0].Luid,
         ) == 0
         {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("locate SeTcbPrivilege");
         }
         privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
         if AdjustTokenPrivileges(owner.0, 0, &privilege, 0, null_mut(), null_mut()) == 0 {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("enable SeTcbPrivilege");
+        }
+        if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+            return Err(io::Error::from_raw_os_error(ERROR_NOT_ALL_ASSIGNED as i32))
+                .context("the broker token does not hold SeTcbPrivilege");
         }
         let mut primary = null_mut();
         let rights = TOKEN_ADJUST_SESSIONID | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_DUPLICATE;
@@ -657,7 +703,7 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
             &mut primary,
         ) == 0
         {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("duplicate the console helper token");
         }
         let primary = OwnedHandle(primary);
         if SetTokenInformation(
@@ -667,7 +713,7 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
             size_of::<u32>() as u32,
         ) == 0
         {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("assign the token to the console session");
         }
         let mut startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
@@ -689,7 +735,7 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
             &mut process,
         ) == 0
         {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("launch the console helper");
         }
         CloseHandle(process.hThread);
         Ok(OwnedHandle(process.hProcess))
