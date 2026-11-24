@@ -1,6 +1,7 @@
 package app.rill.viewer
 
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -34,8 +35,8 @@ class RemoteInputTest {
         val input = fixture.input
         val epoch = checkNotNull(input.beginGesture())
         assertTrue(input.startDrag(epoch))
-        input.move(Offset(10f, 5f), 100f, 50f)
-        input.move(Offset(60f, -5f), 100f, 50f)
+        input.move(Offset(0.1f, 0.1f))
+        input.move(Offset(0.6f, -0.1f))
         input.finishGesture(epoch, completed = true)
         assertEquals(listOf("button", "move", "button"), fixture.packets.map { it.event })
         assertTrue(fixture.packets[0].fields.getBoolean("down"))
@@ -49,9 +50,9 @@ class RemoteInputTest {
     @Test fun pendingMovePublishesLatestPositionWhileFingerIsStillDown() = runBlocking {
         val fixture = Fixture(this)
         val input = fixture.input
-        input.move(Offset(10f, 0f), 100f, 50f)
-        input.move(Offset(10f, 0f), 100f, 50f)
-        input.move(Offset(10f, 0f), 100f, 50f)
+        input.move(Offset(0.1f, 0f))
+        input.move(Offset(0.1f, 0f))
+        input.move(Offset(0.1f, 0f))
         assertEquals(1, fixture.packets.size)
         withTimeout(1000) { while (fixture.packets.size < 2) delay(5) }
         assertFalse(fixture.packets.last().orderedMove)
@@ -63,8 +64,8 @@ class RemoteInputTest {
         val input = fixture.input
         val before = checkNotNull(input.beginGesture())
         assertTrue(input.startDrag())
-        input.move(Offset(10f, 0f), 100f, 50f)
-        input.move(Offset(10f, 0f), 100f, 50f)
+        input.move(Offset(0.1f, 0f))
+        input.move(Offset(0.1f, 0f))
         input.setWindowActive(false)
         assertNull(input.beginGesture())
         input.click(0)
@@ -89,7 +90,7 @@ class RemoteInputTest {
         input.click(2)
         input.scroll(120)
         assertFalse(input.startDrag())
-        input.move(Offset(20f, 20f), 100f, 50f)
+        assertNull(input.move(Offset(0.2f, 0.4f)))
         fixture.ready = true
         assertFalse(input.acceptsGesture(before))
         assertTrue(input.acceptsGesture(checkNotNull(input.beginGesture())))
@@ -113,7 +114,7 @@ class RemoteInputTest {
         val input = fixture.input
         val before = checkNotNull(input.beginGesture())
         assertTrue(input.startDrag())
-        input.move(Offset(10f, 0f), 100f, 50f)
+        input.move(Offset(0.1f, 0f))
         input.release()
         assertFalse(input.dragging)
         assertNull(input.pointer)
@@ -139,5 +140,25 @@ class RemoteInputTest {
         input.setWindowFocus(true)
         assertFalse(input.acceptsGesture(before))
         assertEquals(listOf("button", "button", "button", "release"), fixture.packets.map { it.event })
+    }
+
+    @Test fun zoomedPointerPansThePictureWithoutChangingTheRemoteMove() = runBlocking {
+        val fixture = Fixture(this)
+        val input = fixture.input
+        val camera = ViewerCamera(IntSize(800, 680), 16f / 9f)
+        val epoch = checkNotNull(input.beginGesture())
+        val zoom = 2f
+        val start = Offset(.5f, .5f)
+        val pointer = checkNotNull(input.move(camera.sourceDelta(Offset(480f, 0f), zoom)))
+        val center = camera.followPointer(start, pointer, zoom, fill = false, inset = 24f)
+        assertTrue(center.x > start.x)
+        assertEquals(.8, fixture.packets.single().fields.getDouble("x"), .0001)
+        assertEquals(.5, fixture.packets.single().fields.getDouble("y"), .0001)
+        assertEquals(376f, camera.screenDelta(pointer - center, zoom).x, .0001f)
+        val next = checkNotNull(input.move(camera.sourceDelta(Offset(64f, 0f), zoom)))
+        val followed = camera.followPointer(center, next, zoom, fill = false, inset = 24f)
+        input.finishGesture(epoch, completed = true)
+        assertEquals(.84, fixture.packets.last().fields.getDouble("x"), .0001)
+        assertEquals(376f, camera.screenDelta(next - followed, zoom).x, .0001f)
     }
 }

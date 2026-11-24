@@ -220,6 +220,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         disconnect()
         val rtc = engine ?: RtcEngine(app).also { engine = it }
         host = remote
+        remoteInput.changeTouchpad(remote.canControl)
         connectionFeedback.connecting()
         session = Session(app, viewModelScope, rtc, remote, this)
     }
@@ -445,6 +446,16 @@ private fun Viewer(model: ViewerModel) {
                 requestedZoom = next
             }
         }
+        val inset = with(density) { 24.dp.toPx() }
+        val movePointer = rememberUpdatedState<(Offset) -> Unit> { delta ->
+            input.move(camera.sourceDelta(delta, zoom))?.let { pointer ->
+                center = camera.followPointer(center, pointer, zoom, fillMode, inset)
+            }
+        }
+        val pinch = rememberUpdatedState<(TouchpadAction.Zoom) -> Unit> { action ->
+            transform(action.at, action.pan, action.factor)
+        }
+        val settlePinch = rememberUpdatedState<() -> Unit> { model.focus(viewport.value, settled = true) }
         LaunchedEffect(display) {
             if (display != null && display != cameraDisplay) {
                 reset(false)
@@ -465,10 +476,11 @@ private fun Viewer(model: ViewerModel) {
             Box(Modifier.size(with(density) { camera.width.toDp() }, with(density) { camera.height.toDp() })
                 .graphicsLayer {
                     val focus = camera.centerAt(center, zoom, fillMode)
+                    val translation = camera.screenDelta(Offset(.5f, .5f) - focus, zoom)
                     scaleX = zoom
                     scaleY = zoom
-                    translationX = (.5f - focus.x) * camera.width * zoom
-                    translationY = (.5f - focus.y) * camera.height * zoom
+                    translationX = translation.x
+                    translationY = translation.y
                 }) {
                 val egl = model.eglContext
                 if (egl != null) Video(model, egl, Modifier.fillMaxSize())
@@ -540,8 +552,9 @@ private fun Viewer(model: ViewerModel) {
                     }
                 }
             }
-            if (model.remoteInput.touchpad) Box(Modifier.matchParentSize().remoteTouchpad(model.remoteInput, camera))
-            else Box(Modifier.matchParentSize()
+            if (model.host?.canControl == true && input.touchpad) {
+                Box(Modifier.matchParentSize().remoteTouchpad(input, camera, movePointer, pinch, settlePinch))
+            } else Box(Modifier.matchParentSize()
                 .pointerInput(camera, picture?.display, picture?.inputRevision) {
                     detectTapGestures(onTap = { toolsOpen = !toolsOpen }, onDoubleTap = { point ->
                         if (zoom > 1f) reset(false) else transform(point, Offset.Zero, 2f)

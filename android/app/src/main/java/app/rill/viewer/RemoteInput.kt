@@ -129,12 +129,11 @@ internal class RemoteInput(
 
     private fun coordinates() = JSONObject().put("x", position().x.toDouble()).put("y", position().y.toDouble())
 
-    fun move(delta: Offset, width: Float, height: Float) {
-        if (!canSend()) return
+    fun move(delta: Offset): Offset? {
+        if (!canSend()) return null
         val point = position()
-        val next = Offset((point.x + delta.x / width.coerceAtLeast(1f)).coerceIn(0f, 1f),
-            (point.y + delta.y / height.coerceAtLeast(1f)).coerceIn(0f, 1f))
-        if (next == point) return
+        val next = Offset((point.x + delta.x).coerceIn(0f, 1f), (point.y + delta.y).coerceIn(0f, 1f))
+        if (next == point) return next
         pointer = next
         moveDirty = true
         val wait = nextMove - clock()
@@ -147,6 +146,7 @@ internal class RemoteInput(
                 flushMove()
             }
         }
+        return next
     }
 
     private fun flushMove() {
@@ -285,7 +285,13 @@ internal fun windowsKey(key: Int): Int? = when (key) {
     else -> null
 }
 
-internal fun Modifier.remoteTouchpad(input: RemoteInput, camera: ViewerCamera) = pointerInput(input, camera) {
+internal fun Modifier.remoteTouchpad(
+    input: RemoteInput,
+    camera: ViewerCamera,
+    move: State<(Offset) -> Unit>,
+    zoom: State<(TouchpadAction.Zoom) -> Unit>,
+    settled: State<() -> Unit>,
+) = pointerInput(input, camera) {
     awaitEachGesture {
         val first = awaitFirstDown()
         val epoch = input.beginGesture() ?: return@awaitEachGesture
@@ -293,6 +299,7 @@ internal fun Modifier.remoteTouchpad(input: RemoteInput, camera: ViewerCamera) =
         val gesture = TouchpadGesture(first, viewConfiguration.touchSlop,
             viewConfiguration.longPressTimeoutMillis, 26.dp.toPx())
         var completed = false
+        var zoomed = false
         try {
             do {
                 val event = awaitPointerEvent()
@@ -300,10 +307,14 @@ internal fun Modifier.remoteTouchpad(input: RemoteInput, camera: ViewerCamera) =
                 when (val action = gesture.update(event.changes)) {
                     is TouchpadAction.Move -> {
                         if (action.startDrag && !input.dragging && !input.startDrag(epoch)) return@awaitEachGesture
-                        input.move(action.delta, camera.width.toFloat(), camera.height.toFloat())
+                        move.value(action.delta)
                     }
                     is TouchpadAction.Scroll -> input.scroll(action.delta)
                     is TouchpadAction.Click -> input.click(action.button)
+                    is TouchpadAction.Zoom -> {
+                        zoom.value(action)
+                        zoomed = true
+                    }
                     null -> Unit
                 }
                 if (gesture.cancelled) return@awaitEachGesture
@@ -312,6 +323,7 @@ internal fun Modifier.remoteTouchpad(input: RemoteInput, camera: ViewerCamera) =
             completed = true
         } finally {
             input.finishGesture(epoch, completed)
+            if (completed && zoomed) settled.value()
         }
     }
 }
