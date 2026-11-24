@@ -55,9 +55,10 @@ use windows_sys::Win32::{
         },
         DuplicateTokenEx, GetTokenInformation, IsWellKnownSid, LookupPrivilegeValueW,
         OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED,
-        SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_PRIVILEGES,
-        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES,
-        TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser, WELL_KNOWN_SID_TYPE,
+        SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser,
+        WELL_KNOWN_SID_TYPE,
         WinBuiltinAdministratorsSid, WinLocalServiceSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
@@ -653,11 +654,7 @@ fn report_broker_problem(session: u32, problem: String, last: &mut Option<(u32, 
     }
 }
 
-fn launch_console(session: u32) -> Result<OwnedHandle> {
-    let executable = std::env::current_exe().context("locate the installed broker executable")?;
-    let path = wide(executable.as_os_str());
-    let mut arguments = wide(format!("\"{}\" --console-helper", executable.display()));
-    let mut desktop = wide(r"WinSta0\Default");
+fn console_token(session: u32) -> Result<OwnedHandle> {
     unsafe {
         let mut handle = null_mut();
         if OpenProcessToken(
@@ -693,7 +690,12 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
                 .context("the broker token does not hold SeTcbPrivilege");
         }
         let mut primary = null_mut();
-        let rights = TOKEN_ADJUST_SESSIONID | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_DUPLICATE;
+        // The session update checks both adjustment rights on the duplicate.
+        let rights = TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID
+            | TOKEN_ASSIGN_PRIMARY
+            | TOKEN_QUERY
+            | TOKEN_DUPLICATE;
         if DuplicateTokenEx(
             owner.0,
             rights,
@@ -715,6 +717,17 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
         {
             return Err(io::Error::last_os_error()).context("assign the token to the console session");
         }
+        Ok(primary)
+    }
+}
+
+fn launch_console(session: u32) -> Result<OwnedHandle> {
+    let executable = std::env::current_exe().context("locate the installed broker executable")?;
+    let path = wide(executable.as_os_str());
+    let mut arguments = wide(format!("\"{}\" --console-helper", executable.display()));
+    let mut desktop = wide(r"WinSta0\Default");
+    let primary = console_token(session)?;
+    unsafe {
         let mut startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
             lpDesktop: desktop.as_mut_ptr(),
@@ -739,6 +752,35 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
         }
         CloseHandle(process.hThread);
         Ok(OwnedHandle(process.hProcess))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated Windows LocalSystem process and an active console session"]
+    fn duplicated_broker_token_can_move_to_console_session() -> Result<()> {
+        let session = unsafe { WTSGetActiveConsoleSessionId() };
+        ensure!(session != 0 && session != u32::MAX, "no active console session");
+        let token = console_token(session)?;
+        let mut actual = u32::MAX;
+        let mut size = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenSessionId,
+                (&mut actual as *mut u32).cast(),
+                size_of::<u32>() as u32,
+                &mut size,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error()).context("read the duplicate token session");
+        }
+        assert_eq!(actual, session);
+        Ok(())
     }
 }
 
