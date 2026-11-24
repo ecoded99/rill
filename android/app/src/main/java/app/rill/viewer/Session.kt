@@ -15,6 +15,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
@@ -24,6 +25,7 @@ import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RTCStatsReport
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
@@ -45,6 +47,11 @@ data class Picture(
     val pointerY: Float? = null,
     val sourceWidth: Int = width,
     val sourceHeight: Int = height,
+    val inputRevision: Int = 0,
+    val textInput: Boolean = false,
+    val display: String? = null,
+    val holdVideo: Boolean = false,
+    val orderedDrag: Boolean = false,
 )
 
 data class Viewport(val left: Float, val top: Float, val right: Float, val bottom: Float,
@@ -73,13 +80,15 @@ internal interface SessionListener {
     fun route(route: Route?)
     fun track(track: VideoTrack?)
     fun picture(picture: Picture)
+    fun textResult(serial: Int, applied: Boolean)
+    fun displays(catalog: DisplayCatalog?)
     fun patch(bitmap: Bitmap)
     fun detail(tile: DetailTile)
     fun readingStrip(tile: DetailTile?)
     fun clearDetail()
     fun removeDetail(key: Int)
     fun warning(message: String)
-    fun diagnostic(rtt: Int, loss: Int, receivedKbps: Int?)
+    fun stats(info: NerdStats)
     fun frameAge(): Int
 }
 
@@ -87,7 +96,7 @@ internal class Session(
     context: Context,
     private val scope: CoroutineScope,
     private val engine: RtcEngine,
-    host: Remote,
+    private val host: Remote,
     private val listener: SessionListener,
 ) {
     private val paths = host.routes.map { Path(host, it) }
@@ -111,6 +120,10 @@ internal class Session(
     private var wins = 0
     private var switched = 0L
     private var current: Picture? = null
+    private var inputSerial = 0
+    private var displayCatalog: DisplayCatalog? = null
+    private var lastDisplay: String? = null
+    private var lastDisplayRevision: Int? = null
     private var working: Bitmap? = null
     private var overviewId = 0
     private var baseId = 0
@@ -134,6 +147,11 @@ internal class Session(
     private var activated = false
     private var compactFocus = false
     private var viewportReceipt = 0
+    private var recovery = Recovery.Initial
+    private var recoveryDeadline: Long? = null
+    private var statsSampler: NerdStatsSampler? = null
+    private var statsJob: Job? = null
+    private var nextStatsAt = 0L
     private val ticker: Job
 
     init {
@@ -143,15 +161,19 @@ internal class Session(
             while (!closed) {
                 paths.forEach { it.tick() }
                 select()
+                val deadline = recoveryDeadline
+                if (deadline != null && now() >= deadline) active?.let { path ->
+                    recovery = Recovery.Redialed
+                    path.reset()
+                    switch(null)
+                    select()
+                }
                 if (now() >= nextFeedback) {
                     nextFeedback = now() + 850
                     active?.let { path ->
-                        path.send("fast", message("feedback").put("bitrate", path.bitrate.roundToInt())
-                            .put("measured", path.measured()).put("rtt", path.rtt.roundToInt())
-                            .put("loss", path.loss()).put("age", listener.frameAge()))
-                        path.sampleTraffic()
-                        listener.diagnostic(path.rtt.roundToInt(), path.loss().roundToInt(), path.receivedKbps)
+                        path.feedback(listener.frameAge())
                     }
+                    pollStats()
                 }
                 if (active == null && paths.all { it.error.isNotEmpty() }) listener.warning(paths.first().error)
                 delay(250)
@@ -162,12 +184,97 @@ internal class Session(
     fun close() {
         if (closed) return
         closed = true
+        statsSampler = null
+        statsJob?.cancel()
         runCatching { connectivity.unregisterNetworkCallback(callback) }
         ticker.cancel()
         focusUpdate?.cancel()
         active?.send("control", message("deactivate"))
         for (path in paths) path.reset()
         active = null
+    }
+
+    fun input(event: String, fields: JSONObject, orderedMove: Boolean = false): Boolean =
+        sendInput(event, fields, orderedMove) != null
+
+    fun sendText(text: String): Int? = sendInput("text", JSONObject().put("text", text))
+
+    fun pictureDisplayed() {
+        recovery = Recovery.Playing
+        recoveryDeadline = null
+    }
+
+    fun setStatsVisible(visible: Boolean) {
+        if (closed || visible == (statsSampler != null)) return
+        statsSampler = if (visible) NerdStatsSampler() else null
+        if (visible) {
+            listener.stats(statsState())
+            pollStats()
+        } else statsJob?.cancel()
+    }
+
+    private fun statsState() = NerdStats(current?.mode?.takeIf { it == "video" || it == "patches" }, recovery)
+
+    private fun refreshStatsMode() {
+        statsSampler?.let {
+            it.resetVideo()
+            listener.stats(statsState())
+        }
+    }
+
+    private fun pollStats() {
+        val sampler = statsSampler ?: return
+        if (statsJob?.isActive == true || now() < nextStatsAt) return
+        nextStatsAt = now() + 2500
+        val path = active
+        val peer = path?.connection
+        if (peer == null) {
+            listener.stats(statsState())
+            return
+        }
+        val generation = current?.generation
+        val mode = current?.mode
+        statsJob = scope.launch {
+            val report = withTimeoutOrNull(2000) {
+                suspendCancellableCoroutine<RTCStatsReport?> { continuation ->
+                    try {
+                        peer.getStats { continuation.resume(it) }
+                    } catch (_: IllegalStateException) {
+                        continuation.resume(null)
+                    }
+                }
+            }
+            if (statsSampler === sampler && active === path && path.connection === peer &&
+                current?.generation == generation && current?.mode == mode
+            ) listener.stats(report?.let { sampler.read(it, statsState()) } ?: statsState())
+        }
+    }
+
+    private fun sendInput(event: String, fields: JSONObject, orderedMove: Boolean = false): Int? {
+        if (!host.canControl || closed) return null
+        val path = active?.takeIf { it.viable() } ?: return null
+        val picture = current
+        val revision = picture?.inputRevision ?: 0
+        if ((event != "release" && revision == 0) || (event == "text" && picture?.textInput != true)) return null
+        val move = event == "move"
+        val fast = move && !(orderedMove && picture?.orderedDrag == true)
+        val serial = ++inputSerial
+        val sent = path.send(if (fast) "fast" else "control", fields.put("type", "input")
+            .put("event", event).put("revision", revision).put("serial", serial),
+            maxBuffered = if (move) 2400L else 8192L)
+        // A reliable command can be a key or button release. A broken control path
+        // must relinquish the lease instead of silently leaving input held.
+        if (!move && !sent) path.reset()
+        return serial.takeIf { sent }
+    }
+
+    fun selectDisplay(id: String) {
+        if (!host.canControl) return
+        val catalog = displayCatalog ?: return
+        val path = active?.takeIf { it.viable() } ?: return
+        if (catalog.canSelect && id != catalog.selected && catalog.choices.any { it.id == id }) {
+            path.send("control", message("select_display").put("id", id))
+        }
     }
 
     fun focus(viewport: Viewport, settled: Boolean = false) {
@@ -286,6 +393,11 @@ internal class Session(
         // The host expires an unreachable lease without queuing a control message on the old path.
         active?.takeIf { it.viable() }?.send("control", message("deactivate"))
         active = path
+        recoveryDeadline = null
+        if (recovery == Recovery.Playing) recovery = Recovery.Waiting
+        displayCatalog = null
+        lastDisplayRevision = null
+        listener.displays(null)
         activated = false
         sentViewport = -1
         compactFocus = false
@@ -294,6 +406,11 @@ internal class Session(
         pipeline = false
         keepsViewLease = false
         current = null
+        if (statsSampler != null) {
+            statsJob?.cancel()
+            statsSampler = NerdStatsSampler()
+            listener.stats(statsState())
+        }
         working = null
         overviewId = 0
         baseId = 0
@@ -307,6 +424,7 @@ internal class Session(
         if (path != null) {
             listener.track(path.track)
             val activate = message("activate").put("serial", ++serial).put("independent_patches", true)
+                .put("fit_handoff", true)
             focusUpdate = scope.launch {
                 // Both messages share the reliable channel. A congested uplink can
                 // reject a local send before WebRTC has queued it for delivery.
@@ -323,8 +441,10 @@ internal class Session(
                 path.pong(data.getInt("id"), data.optString("padding").length)
                 select()
             }
-            "bandwidth_probe" -> path.measureBandwidth(data.getInt("id"), data.getInt("part"),
-                data.optString("padding").length, arrival)
+            "bandwidth_probe" -> if (path.measureBandwidth(data.getInt("id"), data.getInt("part"),
+                data.optString("padding").length, arrival)) {
+                path.feedback(if (path == active) listener.frameAge() else 0)
+            }
             "cursor" -> if (path == active) {
                 val picture = current
                 if (picture?.generation == data.optInt("generation") && newCursor(data)) {
@@ -335,11 +455,22 @@ internal class Session(
                 }
             }
             "waiting" -> if (path == active) {
+                val hadPicture = current != null
                 current = null
+                recoveryDeadline = null
+                if (hadPicture) refreshStatsMode()
                 clearDetail(keepDisplayed = true)
                 listener.warning("Waiting for the host display…")
             }
+            "displays" -> if (path == active) {
+                displayCatalog = DisplayCatalog.parse(data)
+                listener.displays(displayCatalog)
+            }
+            "text_result" -> if (path == active) {
+                listener.textResult(data.getInt("serial"), data.getBoolean("applied"))
+            }
             "status" -> if (path == active) {
+                if (recovery == Recovery.Waiting && recoveryDeadline == null) recoveryDeadline = now() + 4000
                 tileCache = data.optBoolean("tile_cache", false)
                 pipeline = data.optBoolean("detail_pipeline", false)
                 compactFocus = data.optBoolean("compact_focus", false)
@@ -347,22 +478,44 @@ internal class Session(
                 val width = data.getInt("width")
                 val height = data.getInt("height")
                 val generation = data.getInt("generation")
-                if (generation != current?.generation) {
+                val display = data.optString("display").takeUnless { data.isNull("display") }
+                val displayRevision = data.optInt("revision").takeIf { display != null }
+                val sourceChanged = lastDisplay != null && display != null && (lastDisplay != display ||
+                    lastDisplayRevision != null && lastDisplayRevision != displayRevision)
+                lastDisplay = display
+                lastDisplayRevision = displayRevision
+                if (sourceChanged) {
+                    focusUpdate?.cancel()
+                    focusUpdate = null
+                    lastViewport = null
+                    sentViewport = -1
+                }
+                val mode = data.getString("mode")
+                val previous = current
+                val newGeneration = generation != previous?.generation
+                val holdVideo = !sourceChanged && mode == "patches" && data.optBoolean("hold_video") &&
+                    (if (newGeneration) previous?.mode == "video" && listener.frameAge() in 1..3200
+                    else previous?.holdVideo == true)
+                if (newGeneration) {
                     working = null
                     overviewId = 0
                     baseId = 0
                     cursorSequence = -1
                     patchIds.clear()
-                    clearDetail(keepDisplayed = true)
+                    clearDetail(keepDisplayed = !sourceChanged)
                 }
                 val (x, y) = if (newCursor(data)) {
                     val pointer = data.optJSONArray("cursor")
                     pointer?.optDouble(0)?.toFloat() to pointer?.optDouble(1)?.toFloat()
                 } else current?.let { it.pointerX to it.pointerY } ?: (null to null)
-                val picture = Picture(data.getString("mode"), generation, width, height, x, y,
-                    data.optInt("source_width", width), data.optInt("source_height", height))
+                val picture = Picture(mode, generation, width, height, x, y,
+                    data.optInt("source_width", width), data.optInt("source_height", height),
+                    inputRevision = data.optInt("revision"), textInput = data.optBoolean("text_input"),
+                    display = display, holdVideo = holdVideo, orderedDrag = data.optBoolean("ordered_drag"))
                 current = picture
+                if (newGeneration || previous?.mode != mode) refreshStatsMode()
                 listener.picture(picture)
+                if (!newGeneration && previous?.holdVideo == true && !holdVideo) publishPatch()
             }
         }
     }
@@ -389,6 +542,11 @@ internal class Session(
         val stamp = detailIds.remove(key) ?: return
         detailPixels -= stamp.pixels
         listener.removeDetail(key)
+    }
+
+    private fun publishPatch() {
+        if (current?.holdVideo == true) return
+        working?.let { listener.patch(it.copy(Bitmap.Config.ARGB_8888, false)) }
     }
 
     private fun onPixels(path: Path, payload: ByteArray) {
@@ -473,7 +631,7 @@ internal class Session(
             assemblies.clear()
             patchIds.clear()
             invalidated?.forEach(::removeDetail)
-            listener.patch(moved.copy(Bitmap.Config.ARGB_8888, false))
+            publishPatch()
             path.send("control", message("patch_ack").put("id", id))
             return
         }
@@ -497,7 +655,7 @@ internal class Session(
             } else if (overview) clearDetail() else invalidateDetail(picture, x, y, width, height)
             Canvas(base).drawBitmap(decoded, null, Rect(x, y, x + width, y + height), Paint(Paint.FILTER_BITMAP_FLAG))
             if (!overview) patchIds[tile] = id
-            listener.patch(base.copy(Bitmap.Config.ARGB_8888, false))
+            publishPatch()
             path.send("control", message("patch_ack").put("id", id))
         } finally {
             decoded.recycle()
@@ -705,7 +863,6 @@ internal class Session(
         listener.picture(updated)
     }
     private data class BandwidthProbe(val id: Int, val sent: Long, var first: Long = 0)
-    private data class TrafficSample(val transport: String, val timeUs: Double, val bytes: Long)
 
     private inner class Path(private val host: Remote, val route: Route) {
         var error = ""
@@ -728,39 +885,19 @@ internal class Session(
         private var measuredAt = 0L
         private var small = 0.0
         private var big = 0.0
-        private var lastTraffic: TrafficSample? = null
-        private var nextTraffic = 0L
         private var nextProbe = 0L
         private var lastCapacityProbe = 0L
-        var receivedKbps: Int? = null
-            private set
-
-        fun sampleTraffic() {
-            val peer = pc ?: return
-            val time = now()
-            if (time < nextTraffic) return
-            nextTraffic = time + 950
-            peer.getStats { report ->
-                val transport = report.statsMap.values.firstOrNull { it.type == "transport" } ?: return@getStats
-                val bytes = (transport.members["bytesReceived"] as? Number)?.toLong() ?: return@getStats
-                val current = TrafficSample(transport.id, transport.timestampUs, bytes)
-                scope.launch {
-                    if (closed || peer != pc || active !== this@Path) return@launch
-                    val previous = lastTraffic
-                    lastTraffic = current
-                    if (previous != null && previous.transport == current.transport &&
-                        current.timeUs > previous.timeUs && current.bytes >= previous.bytes
-                    ) {
-                        receivedKbps = ((current.bytes - previous.bytes) * 8000.0 /
-                            (current.timeUs - previous.timeUs)).roundToInt()
-                    }
-                }
-            }
-        }
+        private var feedbackSequence = 0
+        val connection get() = pc
 
         fun loss() = recent.count { !it } * 100.0 / max(16, recent.size)
         fun measured() = measuredAt > 0 && now() - measuredAt < 16_000
         fun score() = rtt + 32_768_000 / bitrate + loss() * 12
+        fun feedback(age: Int) {
+            send("fast", message("feedback").put("sequence", ++feedbackSequence)
+                .put("bitrate", bitrate.roundToInt()).put("measured", measured())
+                .put("rtt", rtt.roundToInt()).put("loss", loss()).put("age", age))
+        }
         fun viable() = heard > 0 && now() - heard < 2700 && channels["control"]?.state() == DataChannel.State.OPEN
         fun awaitingRecovery() = heard > 0 && now() - heard < 8500 && channels["control"]?.state() == DataChannel.State.OPEN
 
@@ -792,12 +929,13 @@ internal class Session(
             }
             val id = ++sequence
             val probeInterval = when {
-                !busy && samples >= 3 -> 20_000
-                measured() && bitrate <= 96_000 -> 8_000
-                measured() && bitrate <= 180_000 -> 5_200
-                else -> 3_200
+                !measured() -> 1_600
+                this != active -> 10_000
+                bitrate <= 96_000 -> 5_200
+                bitrate <= 180_000 -> 3_600
+                else -> 2_400
             }
-            val requestProbe = time - lastCapacityProbe >= probeInterval
+            val requestProbe = lastCapacityProbe == 0L || time - lastCapacityProbe >= probeInterval
             val size = if (requestProbe) 940 else 12
             if (requestProbe) bandwidthProbe = BandwidthProbe(id, time)
             if (send("fast", message("ping").put("id", id).put("bytes", size).put("bandwidth_probe", requestProbe))) {
@@ -812,6 +950,9 @@ internal class Session(
             if (heard > 0 && arrived - heard >= 2700) {
                 recent.clear()
                 pending.clear()
+                measuredAt = 0
+                lastCapacityProbe = 0
+                rtt = 0.0
             }
             heard = arrived
             samples++
@@ -826,8 +967,8 @@ internal class Session(
             }
         }
 
-        fun measureBandwidth(id: Int, part: Int, bytes: Int, arrival: Long) {
-            val probe = bandwidthProbe?.takeIf { it.id == id && arrival - it.sent <= 2400 && bytes == 760 } ?: return
+        fun measureBandwidth(id: Int, part: Int, bytes: Int, arrival: Long): Boolean {
+            val probe = bandwidthProbe?.takeIf { it.id == id && arrival - it.sent <= 2400 && bytes == 760 } ?: return false
             if (part == 0) {
                 probe.first = arrival
             } else if (part == 1 && probe.first > 0) {
@@ -835,7 +976,9 @@ internal class Session(
                 bitrate = if (measured() && estimate > bitrate) (estimate + bitrate) / 2 else estimate
                 measuredAt = arrival
                 bandwidthProbe = null
+                return true
             }
+            return false
         }
 
         private fun probeRate(bytes: Int, gap: Double) =
@@ -867,11 +1010,8 @@ internal class Session(
             pending.clear()
             bandwidthProbe = null
             measuredAt = 0
-            lastTraffic = null
-            nextTraffic = 0
             nextProbe = 0
             lastCapacityProbe = 0
-            receivedKbps = null
             recent.clear()
             heard = 0
             samples = 0

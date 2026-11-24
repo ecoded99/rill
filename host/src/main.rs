@@ -5,6 +5,10 @@ use std::path::PathBuf;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("rill-host {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     #[cfg(windows)]
     if let Some(mode) = std::env::args().nth(1) {
         match mode.as_str() {
@@ -52,6 +56,9 @@ async fn main() -> Result<()> {
     }
     if tailscale {
         config.tailnet = rill_host::find_tailscale().await;
+    }
+    if synthetic {
+        config.label = "Rill test fixture".into();
     }
     let host = Host::start_with_options(&directory, config, synthetic, cap).await?;
     if let Some(role) = invite {

@@ -217,6 +217,7 @@ mod tests {
                 width: image.width(),
                 height: image.height(),
                 revision: 1,
+                source: crate::screen::AUTO_DISPLAY,
             },
             damage: Some(Damage {
                 before,

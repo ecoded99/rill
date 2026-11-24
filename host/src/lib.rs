@@ -75,6 +75,8 @@ pub struct HostStatus {
     pub endpoints: Vec<Route>,
     pub devices: Vec<Device>,
     pub displays: Vec<Display>,
+    #[serde(default)]
+    pub selected_display: Option<String>,
     pub viewers: usize,
     pub relay_online: bool,
     pub direct_online: bool,
@@ -199,11 +201,13 @@ impl Host {
     }
 
     pub fn status(&self) -> HostStatus {
+        let displays = self.screen.displays.borrow().clone();
         HostStatus {
             name: self.config.label.clone(),
             endpoints: self.routes.clone(),
             devices: self.access.lock().unwrap().devices(),
-            displays: self.screen.displays.borrow().clone(),
+            selected_display: self.screen.selection(&displays),
+            displays,
             viewers: self.screen.viewers.load(Ordering::Relaxed),
             relay_online: self.relay_online.load(Ordering::Relaxed),
             direct_online: self.direct_online.load(Ordering::Relaxed),
@@ -220,20 +224,12 @@ impl Host {
     }
 
     pub fn select(&self, id: &str) -> Result<()> {
-        ensure!(
-            self.screen
-                .displays
-                .borrow()
-                .iter()
-                .any(|display| display.id == id),
-            "display unavailable"
-        );
-        self.screen.selected.store(id.parse()?, Ordering::Release);
-        Ok(())
+        self.screen.select(id).map(|_| ())
     }
 
     pub fn revoke(&self, id: &str) -> Result<()> {
-        self.access.lock().unwrap().revoke(id)?;
+        let mut access = self.access.lock().unwrap();
+        access.revoke(id)?;
         self.rtc.close_device(id);
         Ok(())
     }
@@ -300,7 +296,7 @@ impl Host {
         if *self.stopped.borrow() {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, "host is stopped");
         }
-        let authenticated = {
+        let (authenticated, authorization) = {
             let mut access = self.access.lock().unwrap();
             if matches!(call.action.as_str(), "challenge" | "pair") {
                 let result = if call.action == "challenge" {
@@ -314,11 +310,14 @@ impl Host {
                 };
             }
             match access.authenticate(&call) {
-                Ok(device) => device,
+                Ok(device) => {
+                    let authorization = self.rtc.authorization(&device.id);
+                    (device, authorization)
+                }
                 Err(error) => return error_response(StatusCode::FORBIDDEN, error.to_string()),
             }
         };
-        self.authenticated(&call, authenticated, interface, relayed)
+        self.authenticated(&call, authenticated, interface, relayed, authorization)
             .await
     }
 
@@ -328,6 +327,7 @@ impl Host {
         device: Device,
         interface: Option<IpAddr>,
         relayed: bool,
+        authorization: Arc<AtomicBool>,
     ) -> (StatusCode, Value) {
         let device_id = device.id.clone();
         let result = async {
@@ -342,7 +342,7 @@ impl Host {
                     } else {
                         Vec::new()
                     };
-                    self.rtc.offer(device, ice, interface).await
+                    self.rtc.offer(device, ice, interface, authorization.clone()).await
                 }
                 "answer" => {
                     let answer: Answer = decode(&call.data)?;
@@ -357,8 +357,7 @@ impl Host {
         }
         .await;
         let access = self.access.lock().unwrap();
-        if !access.devices().iter().any(|device| device.id == device_id) || *self.stopped.borrow() {
-            self.rtc.close_device(&device_id);
+        if authorization.load(Ordering::Acquire) || !access.devices().iter().any(|device| device.id == device_id) || *self.stopped.borrow() {
             return error_response(StatusCode::FORBIDDEN, "device session revoked");
         }
         match result.and_then(|value| access.reply(call, value)) {

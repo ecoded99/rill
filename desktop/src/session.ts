@@ -1,20 +1,27 @@
 import { request, type Remote, type Route } from "./protocol";
+import { NerdStatsSampler, type NerdStats, type Recovery, type StreamMode } from "./nerd-stats";
 
 export type Status = {
   type: "status"; mode: "video" | "patches"; generation: number;
   revision: number; width: number; height: number; bitrate: number; rtt: number;
   cursor: [number, number] | null;
+  display?: string;
 };
+
+export type DisplayChoice = { id: string; label: string; primary?: boolean };
+export type DisplayCatalog = { displays: DisplayChoice[]; selected: string | null; can_select: boolean };
 
 export type SessionEvents = {
   route(peer: Route | null): void;
   track(stream: MediaStream): void;
   status(info: Status): void;
+  displays(catalog: DisplayCatalog | null): void;
   cursor(generation: number, position: Status["cursor"]): void;
   patch(data: ArrayBuffer, ack: (id: number) => void): void;
   warning(message: string): void;
-  diagnostic(rtt: number, loss: number): void;
+  stats(info: NerdStats): void;
   age(): number;
+  videoViewport(): [number, number] | null;
 };
 
 type Offer = { session: string; sdp: string; ice_servers: RTCIceServer[] };
@@ -33,6 +40,15 @@ export class RemoteSession {
   private focus = { x: 0.5, y: 0.5, pinned: false };
   private inputSerial = 0;
   private revision = 0;
+  private displayCatalog: DisplayCatalog | null = null;
+  private sentVideoViewport: [number, number] | null = null;
+  private recovery: Recovery = "initial";
+  private recoveryDeadline: number | null = null;
+  private statsSampler: NerdStatsSampler | null = null;
+  private statsPending = false;
+  private nextStatsAt = 0;
+  private streamMode: StreamMode | null = null;
+  private streamGeneration: number | null = null;
 
   constructor(private host: Remote, private events: SessionEvents) {
     this.paths = host.routes.map(route => new Path(host, route, this));
@@ -43,6 +59,7 @@ export class RemoteSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.statsSampler = null;
     clearInterval(this.timer);
     this.active?.send("control", { type: "deactivate" });
     for (const path of this.paths) path.close();
@@ -56,9 +73,70 @@ export class RemoteSession {
     });
   }
 
+  selectDisplay(id: string): void {
+    if (this.host.role === "control" && this.active?.viable && this.displayCatalog?.can_select
+      && this.displayCatalog.displays.some(display => display.id === id)) {
+      this.active.send("control", { type: "select_display", id });
+    }
+  }
+
   setFocus(x: number, y: number, pinned: boolean): void {
     this.focus = { x, y, pinned };
     this.active?.send("control", { type: "focus", ...this.focus });
+  }
+
+  pictureDisplayed(): void {
+    this.recovery = "playing";
+    this.recoveryDeadline = null;
+  }
+
+  setStatsVisible(visible: boolean): void {
+    if (this.closed || visible === (this.statsSampler !== null)) return;
+    this.statsSampler = visible ? new NerdStatsSampler() : null;
+    if (visible) {
+      this.events.stats(this.statsState());
+      void this.pollStats();
+    }
+  }
+
+  private statsState(): NerdStats {
+    return { mode: this.streamMode, recovery: this.recovery };
+  }
+
+  private setStreamMode(mode: unknown, generation: number | null): void {
+    const next = mode === "video" || mode === "patches" ? mode : null;
+    if (this.streamMode === next && this.streamGeneration === generation) return;
+    this.streamMode = next;
+    this.streamGeneration = generation;
+    if (this.statsSampler) {
+      this.statsSampler.resetVideo();
+      this.events.stats(this.statsState());
+    }
+  }
+
+  private async pollStats(): Promise<void> {
+    const sampler = this.statsSampler;
+    if (!sampler || this.statsPending || performance.now() < this.nextStatsAt) return;
+    this.nextStatsAt = performance.now() + 2500;
+    const path = this.active;
+    const peer = path?.connection;
+    if (!peer) {
+      this.events.stats(this.statsState());
+      return;
+    }
+    const generation = this.streamGeneration;
+    const mode = this.streamMode;
+    const current = () => this.statsSampler === sampler && this.active === path && path.connection === peer &&
+      this.streamGeneration === generation && this.streamMode === mode;
+    this.statsPending = true;
+    try {
+      const report = await peer.getStats();
+      if (current()) this.events.stats(sampler.read(report, this.statsState()));
+    } catch {
+      if (current()) this.events.stats(this.statsState());
+    } finally {
+      this.statsPending = false;
+    }
   }
 
   onMessage(path: Path, message: string | ArrayBuffer): void {
@@ -68,14 +146,24 @@ export class RemoteSession {
         path.pong(value.id, value.padding?.length ?? 0);
         this.choose();
       } else if (value.type === "bandwidth_probe") {
-        path.measureBandwidth(value.id, value.part, value.padding?.length ?? 0);
+        if (path.measureBandwidth(value.id, value.part, value.padding?.length ?? 0)) {
+          path.feedback(path === this.active ? this.events.age() : 0);
+        }
+      } else if (path === this.active && value.type === "displays" && Array.isArray(value.displays)) {
+        this.displayCatalog = value as DisplayCatalog;
+        this.events.displays(this.displayCatalog);
       } else if (path === this.active && value.type === "status") {
         this.revision = value.revision;
+        this.setStreamMode(value.mode, value.generation);
         this.events.status(value as Status);
+        this.reportVideoViewport();
+        if (this.recovery === "waiting") this.recoveryDeadline ??= performance.now() + 4000;
       } else if (path === this.active && value.type === "cursor") {
         this.events.cursor(value.generation, value.cursor);
       } else if (path === this.active && value.type === "waiting") {
         this.revision = 0;
+        this.recoveryDeadline = null;
+        this.setStreamMode(null, null);
         this.events.warning("Waiting for the host display…");
       }
     } else if (path === this.active) {
@@ -90,14 +178,27 @@ export class RemoteSession {
   private tick(): void {
     for (const path of this.paths) path.ping();
     this.choose();
+    // Control connectivity can recover while the media association stays stalled.
+    // Redial once after the resumed host reports capture but no fresh picture arrives.
+    if (this.active && this.recoveryDeadline !== null && performance.now() >= this.recoveryDeadline) {
+      this.recovery = "redialed";
+      this.active.reset();
+      this.choose();
+    }
     if (this.active) {
-      const age = this.events.age();
-      const { bitrate, rtt, loss, measured } = this.active;
-      this.active.send("fast", { type: "feedback", bitrate: Math.round(bitrate), measured, rtt: Math.round(rtt), loss, age });
-      this.events.diagnostic(rtt, loss);
+      this.reportVideoViewport();
+      this.active.feedback(this.events.age());
     } else if (this.paths.every(path => path.problem)) {
       this.events.warning(this.paths.map(path => path.problem).filter(Boolean)[0] ?? "Looking for the host…");
     }
+    void this.pollStats();
+  }
+
+  private reportVideoViewport(): void {
+    if (this.host.role !== "view" || !this.active?.viable) return;
+    const size = this.events.videoViewport();
+    if (!size || (size[0] === this.sentVideoViewport?.[0] && size[1] === this.sentVideoViewport?.[1])) return;
+    if (this.active.send("control", { type: "video_viewport", size })) this.sentVideoViewport = size;
   }
 
   choose(): void {
@@ -126,12 +227,24 @@ export class RemoteSession {
     if (this.active?.viable) this.active.send("control", { type: "deactivate" });
     this.active = path;
     this.revision = 0;
+    this.displayCatalog = null;
+    this.events.displays(null);
+    this.sentVideoViewport = null;
+    this.recoveryDeadline = null;
+    if (this.recovery === "playing") this.recovery = "waiting";
+    this.streamMode = null;
+    this.streamGeneration = null;
+    if (this.statsSampler) {
+      this.statsSampler = new NerdStatsSampler();
+      this.events.stats(this.statsState());
+    }
     this.wins = 0;
     this.winner = null;
     this.lastSwitch = performance.now();
     this.events.route(path?.route ?? null);
     if (path) {
       path.send("control", { type: "activate", serial: ++this.lease, independent_patches: true });
+      this.reportVideoViewport();
       path.send("control", { type: "focus", ...this.focus });
       if (path.stream) this.events.track(path.stream);
     }
@@ -144,6 +257,8 @@ class Path {
   private pending = new Map<number, Probe>();
   private bandwidthProbe: BandwidthProbe | null = null;
   private measuredAt = -Infinity;
+  private lastCapacityProbe = -Infinity;
+  private feedbackSequence = 0;
   private small = 0;
   private big = 0;
   private last = -Infinity;
@@ -165,6 +280,7 @@ class Path {
 
   constructor(private host: Remote, readonly route: Route, private session: RemoteSession) {}
 
+  get connection(): RTCPeerConnection | null { return this.pc; }
   get loss(): number { return this.losses / Math.max(16, this.recent.length) * 100; }
   get measured(): boolean { return performance.now() - this.measuredAt < 16_000; }
   get viable(): boolean {
@@ -223,25 +339,33 @@ class Path {
     }
   }
 
-  send(label: string, data: object): void {
+  send(label: string, data: object): boolean {
     const channel = this.channels[label];
-    if (channel?.readyState !== "open") return;
-    if (label === "fast" && channel.bufferedAmount >= 2400) return;
+    if (channel?.readyState !== "open") return false;
+    if (label === "fast" && channel.bufferedAmount >= 2400) return false;
     if (label === "control" && channel.bufferedAmount >= 8192) {
       // Restart a congested control path so the host releases held inputs.
       this.reset();
-      return;
+      return false;
     }
     try {
       channel.send(JSON.stringify(data));
+      return true;
     } catch {
       if (label === "control") this.reset();
+      return false;
     }
+  }
+
+  feedback(age: number): void {
+    this.send("fast", { type: "feedback", sequence: ++this.feedbackSequence,
+      bitrate: Math.round(this.bitrate), measured: this.measured,
+      rtt: Math.round(this.rtt), loss: this.loss, age });
   }
 
   ping(): void {
     const now = performance.now();
-    if (this.stopped || this.opening) return;
+    if (this.stopped) return;
     if (!this.pc) {
       if (now > this.deadline) void this.open();
       return;
@@ -260,9 +384,13 @@ class Path {
       }
     }
     const id = ++this.sequence;
-    const bandwidthProbe = id % 4 === 2;
+    const interval = !this.measured ? 1600 : this.bitrate <= 96_000 ? 3400 : 2400;
+    const bandwidthProbe = now - this.lastCapacityProbe >= interval;
     const bytes = bandwidthProbe ? 940 : 12;
-    if (bandwidthProbe) this.bandwidthProbe = { id, sent: now, first: 0 };
+    if (bandwidthProbe) {
+      this.bandwidthProbe = { id, sent: now, first: 0 };
+      this.lastCapacityProbe = now;
+    }
     this.pending.set(id, { sent: now, bytes });
     this.send("fast", { type: "ping", id, bytes, bandwidth_probe: bandwidthProbe });
   }
@@ -275,6 +403,9 @@ class Path {
     if (this.last > 0 && arrived - this.last >= 2700) {
       this.recent = [];
       this.pending.clear();
+      this.measuredAt = -Infinity;
+      this.lastCapacityProbe = -Infinity;
+      this.rtt = 0;
     }
     this.last = arrived;
     this.samples++;
@@ -289,10 +420,10 @@ class Path {
     }
   }
 
-  measureBandwidth(id: number, part: number, bytes: number): void {
+  measureBandwidth(id: number, part: number, bytes: number): boolean {
     const probe = this.bandwidthProbe;
     const now = performance.now();
-    if (probe?.id !== id || now - probe.sent > 2400 || bytes !== 760) return;
+    if (probe?.id !== id || now - probe.sent > 2400 || bytes !== 760) return false;
     if (part === 0) {
       probe.first = now;
     } else if (part === 1 && probe.first) {
@@ -300,7 +431,9 @@ class Path {
       this.bitrate = this.measured && estimate > this.bitrate ? (estimate + this.bitrate) / 2 : estimate;
       this.measuredAt = now;
       this.bandwidthProbe = null;
+      return true;
     }
+    return false;
   }
 
   private probeRate(bytes: number, gap: number): number {
@@ -318,7 +451,7 @@ class Path {
     this.losses = this.recent.filter(answer => !answer).length;
   }
 
-  private reset(): void {
+  reset(): void {
     const pc = this.pc;
     this.pc = null;
     this.stream = null;
@@ -326,6 +459,7 @@ class Path {
     this.pending.clear();
     this.bandwidthProbe = null;
     this.measuredAt = -Infinity;
+    this.lastCapacityProbe = -Infinity;
     this.last = -Infinity;
     this.lastPing = -Infinity;
     this.samples = 0;

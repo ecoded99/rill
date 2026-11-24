@@ -66,7 +66,7 @@ use windows_sys::Win32::{
     },
     System::{
         Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+            ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
         },
         RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
@@ -736,6 +736,8 @@ struct CaptureRequest {
 struct DisplayReply {
     displays: Vec<Display>,
     image: Option<ImageInfo>,
+    #[serde(default)]
+    requested: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -756,6 +758,7 @@ struct ImageInfo {
 enum InputDelivery {
     Release,
     Apply { event: Input, display: Geometry },
+    Text { text: String, display: Geometry },
 }
 
 pub fn run_console_helper() -> Result<()> {
@@ -790,16 +793,18 @@ pub fn run_console_helper() -> Result<()> {
 }
 
 fn serve_frames(pipe: &mut File, screen: &Screen) -> Result<()> {
+    let mut incoming = None;
     loop {
         let next: CaptureRequest = read_message(pipe)?;
-        screen.selected.store(next.display, Ordering::Release);
+        if incoming != Some(next.display) {
+            screen.selected.store(next.display, Ordering::Release);
+            incoming = Some(next.display);
+        }
         screen
             .viewers
             .store(usize::from(next.on), Ordering::Relaxed);
         let frame = screen
-            .frames
-            .borrow()
-            .clone()
+            .current()
             .filter(|frame| next.on && frame.captured.elapsed().as_millis() < 500);
         let reused = frame.as_ref().is_some_and(|f| {
             f.damage
@@ -810,6 +815,7 @@ fn serve_frames(pipe: &mut File, screen: &Screen) -> Result<()> {
             pipe,
             &DisplayReply {
                 displays: screen.displays.borrow().clone(),
+                requested: Some(screen.selected.load(Ordering::Acquire)),
                 image: frame.as_ref().map(|frame| ImageInfo {
                     reused,
                     damage: frame.damage.clone(),
@@ -838,17 +844,27 @@ fn serve_input(screen: Arc<Screen>) {
         };
         let mut held = HeldInput::default();
         while let Ok(message) = read_message::<InputDelivery>(&mut pipe) {
+            let mut text_applied = None;
+            let text = matches!(&message, InputDelivery::Text { .. });
             on_active_desktop(|| match message {
                 InputDelivery::Release => held.release(),
                 InputDelivery::Apply { event, display } => {
-                    if screen.frames.borrow().as_ref().is_some_and(|frame| {
+                    if screen.current().is_some_and(|frame| {
                         frame.geometry == display
                             && frame.captured.elapsed() < Duration::from_secs(1)
                     }) {
                         held.apply(event, display, false);
                     }
                 }
+                InputDelivery::Text { text, display } => {
+                    text_applied = Some(screen.current().is_some_and(|frame| {
+                        frame.geometry == display && frame.captured.elapsed() < Duration::from_secs(1)
+                    }) && held.apply_text(text, display, false).try_recv().unwrap_or(false));
+                }
             });
+            if text && write_message(&mut pipe, &text_applied.unwrap_or(false)).is_err() {
+                break;
+            }
         }
         on_active_desktop(|| held.release());
     }
@@ -882,6 +898,7 @@ pub(crate) fn receive_frames(
                 let mut previous: Option<Arc<Frame>> = None;
                 while !stop.load(Ordering::Acquire) {
                     let active = viewers.load(Ordering::Relaxed) > 0;
+                    let requested = selected.load(Ordering::Acquire);
                     write_message(
                         &mut pipe,
                         &CaptureRequest {
@@ -889,11 +906,19 @@ pub(crate) fn receive_frames(
                                 .as_ref()
                                 .and_then(|f| f.damage.as_ref().map(|d| (f.geometry, d.serial))),
                             on: active,
-                            display: selected.load(Ordering::Acquire),
+                            display: requested,
                         },
                     )?;
                     let data: DisplayReply = read_message(&mut pipe)?;
-                    displays.send_replace(data.displays);
+                    if let Some(fallback) = data.requested {
+                        let _ = selected.compare_exchange(
+                            requested,
+                            fallback,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    crate::screen::publish_displays(&displays, data.displays);
                     if let Some(info) = data.image {
                         let (width, height) = (info.display.width, info.display.height);
                         ensure!(
@@ -943,18 +968,46 @@ pub(crate) fn receive_frames(
             let _ = read();
         }
         frames.send_replace(None);
+        crate::screen::publish_displays(&displays, Vec::new());
         thread::sleep(Duration::from_millis(260));
     }
 }
 
+struct QueuedInput {
+    revision: u64,
+    delivery: InputDelivery,
+    reply: Option<oneshot::Sender<bool>>,
+}
+
+fn read_text_result(pipe: &mut File) -> Result<bool> {
+    let deadline = Instant::now() + Duration::from_millis(650);
+    loop {
+        let mut prefix = [0u8; 9];
+        let mut read = 0;
+        if unsafe { PeekNamedPipe(pipe.as_raw_handle(), prefix.as_mut_ptr().cast(), prefix.len() as u32,
+                &mut read, null_mut(), null_mut()) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        if read >= 4 {
+            let size = u32::from_le_bytes(prefix[..4].try_into().unwrap());
+            ensure!((4..=5).contains(&size), "invalid text receipt");
+            if read >= 4 + size {
+                return read_message(pipe);
+            }
+        }
+        ensure!(Instant::now() < deadline, "text receipt expired");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 pub(crate) struct InputProxy {
-    send: mpsc::SyncSender<(u64, InputDelivery)>,
+    send: mpsc::SyncSender<QueuedInput>,
     generation: Arc<AtomicU64>,
 }
 
 impl InputProxy {
     pub fn start() -> Self {
-        let (send, receive) = mpsc::sync_channel(48);
+        let (send, receive) = mpsc::sync_channel::<QueuedInput>(48);
         let generation = Arc::new(AtomicU64::new(0));
         let worker = generation.clone();
         thread::spawn(move || {
@@ -975,17 +1028,18 @@ impl InputProxy {
                     }
                     sent = current;
                 }
-                if let Some((revision, action)) = next.filter(|(revision, _)| *revision == current)
-                {
-                    let _ = revision;
+                if let Some(action) = next.filter(|action| action.revision == current) {
                     if connection.is_none() {
                         connection = client(INPUT, WinLocalSystemSid).ok();
                     }
-                    if let Some(pipe) = connection.as_mut() {
-                        if write_message(pipe, &action).is_err() {
-                            connection = None;
-                        }
+                    let result = connection.as_mut().context("input desktop unavailable").and_then(|pipe| {
+                        write_message(pipe, &action.delivery)?;
+                        if action.reply.is_some() { read_text_result(pipe) } else { Ok(true) }
+                    });
+                    if result.is_err() {
+                        connection = None;
                     }
+                    if let Some(reply) = action.reply { let _ = reply.send(result.unwrap_or(false)); }
                 }
             }
         });
@@ -997,12 +1051,16 @@ impl InputProxy {
     }
 
     pub fn send(&self, event: Input, display: Geometry) {
+        self.queue(InputDelivery::Apply { event, display }, None);
+    }
+
+    pub fn text(&self, text: String, display: Geometry, reply: oneshot::Sender<bool>) {
+        self.queue(InputDelivery::Text { text, display }, Some(reply));
+    }
+
+    fn queue(&self, delivery: InputDelivery, reply: Option<oneshot::Sender<bool>>) {
         let revision = self.generation.load(Ordering::Acquire);
-        if self
-            .send
-            .try_send((revision, InputDelivery::Apply { event, display }))
-            .is_err()
-        {
+        if self.send.try_send(QueuedInput { revision, delivery, reply }).is_err() {
             self.reset();
         }
     }

@@ -19,7 +19,7 @@ export function bytes(value: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/")), x => x.charCodeAt(0));
 }
 
-function routeAllowed(route: Route): boolean {
+export function routeAllowed(route: Route): boolean {
   const parsed = new URL(route.base);
   if (parsed.username || parsed.password || parsed.search || parsed.hash || parsed.pathname !== "/") return false;
   if (route.kind === "kamatera") return parsed.protocol === "https:";
@@ -52,7 +52,7 @@ async function keyStore(): Promise<IDBDatabase> {
   });
 }
 
-async function identity(host: string, create: boolean): Promise<Identity> {
+async function identity(host: string, create: boolean): Promise<Identity & { restored: boolean }> {
   const db = await keyStore();
   try {
     const stored = await new Promise<Identity | undefined>((resolve, reject) => {
@@ -60,7 +60,7 @@ async function identity(host: string, create: boolean): Promise<Identity> {
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
-    if (stored) return stored;
+    if (stored) return { ...stored, restored: true };
     if (!create) throw new Error("This device key is missing. Pair this PC again.");
     const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
     const public_key = base64(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)));
@@ -71,7 +71,7 @@ async function identity(host: string, create: boolean): Promise<Identity> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    return created;
+    return { ...created, restored: false };
   } finally {
     db.close();
   }
@@ -136,12 +136,24 @@ export async function pair(invite: Invitation, label: string): Promise<Remote> {
   const key = await identity(invite.host, true);
   const { route, nonce } = await Promise.any(invite.routes.map(async route => ({ route, nonce: await challenge(invite, route, key) })))
     .catch(() => { throw new Error("The PC is unreachable on the addresses in this code."); });
+  if (key.restored) {
+    const grant = await signed<{ role: Role }>(invite, route, "device", nonce, key, {}).catch(() => null);
+    if (grant) {
+      if (grant.role !== invite.role) throw new Error("This PC is already paired with a different permission.");
+      return pairedRemote(invite);
+    }
+  }
   const secret = bytes(invite.code);
   const invite_id = base64(new Uint8Array(await crypto.subtle.digest("SHA-256", secret)));
-  const grant = await signed<{ role: Role }>(invite, route, "pair", nonce, key, { label, invite_id }, secret);
-  return { host: invite.host, host_key: invite.host_key, label: invite.label, routes: invite.routes, role: grant.role };
+  const pairNonce = key.restored ? await challenge(invite, route, key) : nonce;
+  const grant = await signed<{ role: Role }>(invite, route, "pair", pairNonce, key, { label, invite_id }, secret);
+  if (grant.role !== invite.role) throw new Error("The host granted a different permission.");
+  return pairedRemote(invite);
 }
 
+function pairedRemote({ host, host_key, label, routes, role }: Invitation): Remote {
+  return { host, host_key, label, routes, role };
+}
 export async function request<T>(host: Remote, route: Route, action: string, data: object): Promise<T> {
   const key = await identity(host.host, false);
   const nonce = await challenge(host, route, key);

@@ -7,7 +7,8 @@ use anyhow::{Context, Result, ensure};
 use image::imageops::{FilterType, crop_imm, overlay, resize};
 use libwebrtc::{
     native::yuv_helper::abgr_to_i420, peer_connection_factory::native::PeerConnectionFactoryExt,
-    prelude::*, stats::RtcStats, video_source::native::NativeVideoSource,
+    prelude::*, rtp_parameters::DegradationPreference, stats::RtcStats,
+    video_source::native::NativeVideoSource,
 };
 use rill_protocol::{
     AdaptiveProfile, Device, IceServer as RelayIceServer, Profile, Role, StreamMode, token,
@@ -19,10 +20,10 @@ use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     net::IpAddr,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 struct Lease {
     session: String,
@@ -38,8 +39,8 @@ struct Leases {
 }
 
 impl Leases {
-    fn activate(&mut self, device: &Device, session: &str, serial: u64) -> bool {
-        if self
+    fn activate(&mut self, device: &Device, session: &str, serial: u64, gate: &PeerGate) -> bool {
+        if gate.closed() || self
             .versions
             .get(&device.id)
             .is_some_and(|previous| *previous >= serial)
@@ -70,6 +71,12 @@ impl Leases {
             .is_some_and(|lease| lease.session == session)
     }
 
+    fn controls(&self, device: &Device, session: &str) -> bool {
+        device.role == Role::Control
+            && self.controller_device.as_deref() == Some(device.id.as_str())
+            && self.active(device, session)
+    }
+
     fn release(&mut self, device: &Device, session: &str) {
         if self.active(device, session) {
             self.active.remove(&device.id);
@@ -82,14 +89,86 @@ impl Leases {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn active_viewer_and_superseded_controller_cannot_control() {
+    let device = |id: &str, role| Device {
+        id: id.into(), label: id.into(), public_key: String::new(), role,
+    };
+    let viewer = device("viewer", Role::View);
+    let controller = device("controller", Role::Control);
+    let replacement = device("replacement", Role::Control);
+    let mut leases = Leases::default();
+    let gate = PeerGate::default();
+    assert!(leases.activate(&viewer, "view", 1, &gate));
+    assert!(!leases.controls(&viewer, "view"));
+    assert!(leases.activate(&controller, "initial", 1, &gate));
+    assert!(!leases.controls(&controller, "wrong"));
+    assert!(leases.controls(&controller, "initial"));
+    assert!(leases.activate(&replacement, "new", 1, &gate));
+    assert!(!leases.controls(&controller, "initial"));
+    assert!(leases.controls(&replacement, "new"));
+}
+
+#[derive(Default)]
+struct PeerGate {
+    revoked: Arc<AtomicBool>,
+    overflowed: AtomicBool,
+}
+
+impl PeerGate {
+    fn closed(&self) -> bool {
+        self.revoked.load(Ordering::Acquire) || self.overflowed.load(Ordering::Acquire)
+    }
+
+    fn enqueue(&self, sender: &mpsc::Sender<(Channel, ClientMessage)>, channel: Channel, message: ClientMessage) {
+        if !self.closed() && matches!(sender.try_send((channel, message)), Err(mpsc::error::TrySendError::Full(_)))
+            && channel == Channel::Control {
+            self.overflowed.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reliable_overflow_is_terminal_even_after_queue_drains() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let gate = PeerGate::default();
+    gate.enqueue(&tx, Channel::Fast, ClientMessage::Deactivate);
+    gate.enqueue(&tx, Channel::Fast, ClientMessage::Deactivate);
+    assert!(!gate.closed());
+    gate.enqueue(&tx, Channel::Control, ClientMessage::Deactivate);
+    assert!(gate.closed());
+    assert!(rx.try_recv().is_ok());
+    gate.enqueue(&tx, Channel::Control, ClientMessage::Activate { serial: 2, independent_patches: true, fit_handoff: false });
+    assert!(rx.try_recv().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn revoked_peer_cannot_reacquire_lease_with_queued_activation() {
+    let device = Device { id: "controller".into(), label: "Controller".into(), public_key: String::new(), role: Role::Control };
+    let gate = PeerGate::default();
+    let mut leases = Leases::default();
+    assert!(leases.activate(&device, "old", 1, &gate));
+    gate.revoked.store(true, Ordering::Release);
+    leases.release(&device, "old");
+    leases.versions.remove(&device.id);
+    assert!(!leases.activate(&device, "old", 2, &gate));
+    let new_authorization = PeerGate::default();
+    assert!(leases.activate(&device, "new", 1, &new_authorization));
+}
+
 struct Peer {
     device: Device,
     pc: PeerConnection,
+    gate: Arc<PeerGate>,
 }
 
 pub struct Rtc {
     factory: PeerConnectionFactory,
     peers: Mutex<HashMap<String, Peer>>,
+    authorizations: Mutex<HashMap<String, Arc<AtomicBool>>>,
     leases: Mutex<Leases>,
     screen: Arc<Screen>,
     synthetic: bool,
@@ -103,8 +182,14 @@ enum ClientMessage {
         serial: u64,
         #[serde(default)]
         independent_patches: bool,
+        #[serde(default)]
+        fit_handoff: bool,
     },
     Deactivate,
+    SelectDisplay { id: String },
+    VideoViewport {
+        size: [u32; 2],
+    },
     Ping {
         id: u32,
         #[serde(default)]
@@ -113,6 +198,8 @@ enum ClientMessage {
         bandwidth_probe: bool,
     },
     Feedback {
+        #[serde(default)]
+        sequence: Option<u32>,
         bitrate: u32,
         #[serde(default)]
         measured: bool,
@@ -149,6 +236,41 @@ enum Channel {
     Pixels,
 }
 
+impl Channel {
+    fn carries_input(self, command: &Input) -> bool {
+        self == Self::Control || (self == Self::Fast && matches!(command, Input::Move { .. }))
+    }
+
+    fn accept_input_serial(self, watermark: &mut u32, serial: u32) -> bool {
+        if self != Self::Control && serial <= *watermark {
+            return false;
+        }
+        *watermark = (*watermark).max(serial);
+        true
+    }
+}
+
+#[test]
+fn move_is_the_only_input_allowed_on_the_unordered_channel() {
+    let movement = Input::Move { x: 0.25, y: 0.75 };
+    assert!(Channel::Control.carries_input(&movement));
+    assert!(Channel::Fast.carries_input(&movement));
+    assert!(!Channel::Pixels.carries_input(&movement));
+    assert!(!Channel::Fast.carries_input(&Input::Release));
+    assert!(!Channel::Fast.carries_input(&Input::Button { x: 0.25, y: 0.75, button: 0, down: true }));
+}
+
+#[test]
+fn ordered_input_advances_the_fence_for_delayed_fast_motion() {
+    let mut watermark = 0;
+    assert!(Channel::Fast.accept_input_serial(&mut watermark, 4));
+    assert!(Channel::Control.accept_input_serial(&mut watermark, 3));
+    assert_eq!(watermark, 4);
+    assert!(Channel::Control.accept_input_serial(&mut watermark, 6));
+    assert!(!Channel::Fast.accept_input_serial(&mut watermark, 5));
+    assert!(Channel::Fast.accept_input_serial(&mut watermark, 7));
+}
+
 impl Rtc {
     pub fn new(screen: Arc<Screen>, synthetic: bool, cap_bps: Option<u32>, service: bool) -> Self {
         #[cfg(windows)]
@@ -168,6 +290,7 @@ impl Rtc {
         Self {
             factory: PeerConnectionFactory::default(),
             peers: Mutex::new(HashMap::new()),
+            authorizations: Mutex::new(HashMap::new()),
             leases: Mutex::new(leases),
             screen,
             synthetic,
@@ -180,6 +303,7 @@ impl Rtc {
         device: Device,
         servers: Vec<RelayIceServer>,
         tailnet_ip: Option<IpAddr>,
+        authorization: Arc<AtomicBool>,
     ) -> Result<Value> {
         {
             let peers = self.peers.lock().unwrap();
@@ -212,8 +336,14 @@ impl Rtc {
                 width: 640,
                 height: 360,
             },
-            false,
+            true,
         );
+        // Stop the source's automatic black keepalive before it has a sender. Once
+        // activated, the first frame reaching the viewer must come from the display.
+        video.capture_frame(&VideoFrame::new(
+            VideoRotation::VideoRotation0,
+            I420Buffer::new_black(640, 360),
+        ));
         let track = self
             .factory
             .create_video_track("rill-display", video.clone());
@@ -257,20 +387,22 @@ impl Rtc {
             pixels,
         };
         let (tx, rx) = mpsc::channel(96);
+        let gate = Arc::new(PeerGate { revoked: authorization, ..PeerGate::default() });
         for (label, channel) in [
             (Channel::Control, &channels.control),
             (Channel::Fast, &channels.fast),
             (Channel::Pixels, &channels.pixels),
         ] {
             let tx = tx.clone();
+            let gate = gate.clone();
             channel.on_message(Some(Box::new(move |message| {
                 if message.binary && matches!(label, Channel::Control | Channel::Fast) {
                     if let Some(view) = DetailRequest::from_compact(message.data) {
-                        let _ = tx.try_send((label, ClientMessage::CompactFocus(view)));
+                        gate.enqueue(&tx, label, ClientMessage::CompactFocus(view));
                     }
                 } else if !message.binary && message.data.len() <= 2048 {
                     if let Ok(value) = serde_json::from_slice(message.data) {
-                        let _ = tx.try_send((label, value));
+                        gate.enqueue(&tx, label, value);
                     }
                 }
             })));
@@ -309,13 +441,14 @@ impl Rtc {
                 return Err(err);
             }
         };
-        self.peers.lock().unwrap().insert(
-            id.clone(),
-            Peer {
-                device: device.clone(),
-                pc: pc.clone(),
-            },
-        );
+        {
+            let mut peers = self.peers.lock().unwrap();
+            if gate.closed() {
+                pc.close();
+                anyhow::bail!("device session revoked");
+            }
+            peers.insert(id.clone(), Peer { device: device.clone(), pc: pc.clone(), gate: gate.clone() });
+        }
         let rill = self.clone();
         let session = id.clone();
         tokio::spawn(async move {
@@ -328,9 +461,9 @@ impl Rtc {
                 video,
                 sender,
                 rx,
+                gate,
             )
             .await;
-            rill.leases.lock().unwrap().release(&device, &session);
             rill.peers.lock().unwrap().remove(&session);
         });
         Ok(json!({ "session": id, "sdp": sdp, "ice_servers": servers }))
@@ -342,7 +475,7 @@ impl Rtc {
             .lock()
             .unwrap()
             .get(id)
-            .filter(|peer| peer.device.id == device.id)
+            .filter(|peer| peer.device.id == device.id && !peer.gate.closed())
             .context("unknown session")?
             .pc
             .clone();
@@ -351,7 +484,14 @@ impl Rtc {
         Ok(())
     }
 
+    pub(crate) fn authorization(&self, id: &str) -> Arc<AtomicBool> {
+        self.authorizations.lock().unwrap().entry(id.into()).or_default().clone()
+    }
+
     pub fn close_device(&self, id: &str) {
+        if let Some(fence) = self.authorizations.lock().unwrap().remove(id) {
+            fence.store(true, Ordering::Release);
+        }
         {
             let mut leases = self.leases.lock().unwrap();
             leases.active.remove(id);
@@ -376,6 +516,9 @@ impl Rtc {
     }
 
     pub fn close_all(&self) {
+        for (_, fence) in self.authorizations.lock().unwrap().drain() {
+            fence.store(true, Ordering::Release);
+        }
         {
             let mut leases = self.leases.lock().unwrap();
             leases.held.release();
@@ -429,19 +572,57 @@ struct Channels {
     pixels: DataChannel,
 }
 
-fn send(channel: &DataChannel, value: Value) {
-    if channel.buffered_amount() < 4_096 {
-        let _ = channel.send(value.to_string().as_bytes(), false);
-    }
+fn send(channel: &DataChannel, value: Value) -> bool {
+    channel.buffered_amount() < 4_096 && channel.send(value.to_string().as_bytes(), false).is_ok()
 }
 
 #[derive(Default)]
 struct Sample {
+    received: Option<Instant>,
+    sequence: Option<u32>,
     bitrate: u32,
     measured: bool,
     rtt: u32,
     loss: f64,
     age: u32,
+}
+
+const UNMEASURED_CAPACITY: u32 = 80_000;
+
+impl Sample {
+    fn fresh(&self, now: Instant) -> bool {
+        self.received.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(3))
+    }
+
+    fn capacity(&self, now: Instant, cap: Option<u32>) -> u32 {
+        let estimate = if self.fresh(now) && self.measured && self.bitrate > 0 {
+            self.bitrate
+        } else if self.bitrate > 0 {
+            // A previous weak estimate is safe for pacing the first patch after an outage.
+            self.bitrate.min(UNMEASURED_CAPACITY)
+        } else {
+            UNMEASURED_CAPACITY
+        };
+        estimate.min(cap.unwrap_or(u32::MAX))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stale_capacity_only_lowers_the_fallback_budget() {
+    let now = Instant::now();
+    let mut sample = Sample {
+        received: Some(now),
+        bitrate: 5_000_000,
+        measured: true,
+        ..Sample::default()
+    };
+    let later = now + Duration::from_secs(3);
+    assert_eq!(sample.capacity(now, None), 5_000_000);
+    assert_eq!(sample.capacity(later, None), UNMEASURED_CAPACITY);
+    sample.bitrate = 32_000;
+    assert_eq!(sample.capacity(later, None), 32_000);
+    assert_eq!(sample.capacity(later, Some(24_000)), 24_000);
 }
 
 #[derive(Default)]
@@ -532,6 +713,7 @@ fn zoom_motion_follows_the_visible_region() {
             width: 96,
             height: 54,
             revision: 1,
+            source: crate::screen::AUTO_DISPLAY,
         },
         pixels: RgbImage::from_fn(96, 54, |x, _| {
             Rgb(if x < 30 { background } else { foreground })
@@ -562,6 +744,7 @@ fn video_encoder_input_fits_both_rendered_axes_and_the_link_profile() {
             top: 0,
             left: 0,
             revision: 1,
+            source: crate::screen::AUTO_DISPLAY,
         },
         pixels: image::RgbImage::new(1920, 1080).into(),
         damage: None,
@@ -596,10 +779,21 @@ fn video_encoder_input_fits_both_rendered_axes_and_the_link_profile() {
             cap,
             &[Some(request.viewport())],
             Some(request),
+            None,
             &mut rgba,
         );
         assert_eq!((video.buffer.width(), video.buffer.height()), expected);
     }
+
+    let desktop = Some([1771, 996]);
+    let (limit, _, rate) = video_settings(Profile::Full, Role::View, desktop);
+    assert_eq!((limit, rate), (1920, 4_000_000));
+    let video = to_video(&frame, limit, &[], None, desktop, &mut rgba);
+    assert_eq!((video.buffer.width(), video.buffer.height()), (1770, 994));
+    let tall_window = to_video(&frame, limit, &[], None, Some([688, 1600]), &mut rgba);
+    assert_eq!((tall_window.buffer.width(), tall_window.buffer.height()), (1080, 606));
+    assert_eq!(video_settings(Profile::Full, Role::View, None), (1080, 30, 1_600_000));
+    assert_eq!(video_settings(Profile::Balanced, Role::View, desktop), Profile::Balanced.settings(Role::View));
 }
 
 async fn run_peer(
@@ -611,6 +805,7 @@ async fn run_peer(
     video: NativeVideoSource,
     sender: RtpSender,
     mut messages: mpsc::Receiver<(Channel, ClientMessage)>,
+    gate: Arc<PeerGate>,
 ) {
     let start = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(16));
@@ -618,6 +813,9 @@ async fn run_peer(
     let mut signal = Instant::now();
     let mut probe_response = signal.checked_sub(Duration::from_secs(1)).unwrap_or(signal);
     let mut next_stats = signal;
+    let mut startup_deadline = None;
+    let mut feedback_changed = false;
+    let mut video_loss = 0.0_f64;
     let mut next_frame = signal;
     let mut viewport_changed = None::<Instant>;
     let mut settled_viewport = None;
@@ -633,22 +831,35 @@ async fn run_peer(
     let mut geometry = None::<Geometry>;
     let mut epoch = 0u32;
     let mut input_serial = 0u32;
+    let mut text_serial = 0u32;
+    let mut pending_text = None::<(u32, oneshot::Receiver<bool>, Instant)>;
+    let mut input_revision = 0u32;
+    let mut previous_display = None;
+    let mut await_overview = false;
+    let mut announced_displays = None;
     let mut path_live = false;
     let mut configured = Profile::Patches;
     let mut video_since = None::<Instant>;
     let mut patches = Patches::default();
     let mut patch_window = 1;
     let mut motion = ScreenMotion::default();
+    let mut fast_fit_since = None::<Instant>;
+    let mut supports_fit_handoff = false;
+    let mut hold_video_until = None::<Instant>;
+    let mut fit_handoff_failed = false;
     let mut profile = AdaptiveProfile::default();
     let mut feedback = Sample::default();
     let mut pinned = None;
     let mut detail_request = None;
+    let mut desktop_viewport = None;
     let mut last_activity = None;
     let mut bitrate = 0u32;
-    set_sender(&sender, Profile::Patches, device.role);
+    set_sender(&sender, Profile::Patches, device.role, None);
     loop {
+        if gate.closed() { break; }
         tokio::select! {
             Some((channel, message)) = messages.recv() => {
+                if gate.closed() { break; }
                 let compact = matches!(&message, ClientMessage::CompactFocus(_));
                 let message = match message {
                     ClientMessage::CompactFocus(view) if device.role == Role::View => {
@@ -663,23 +874,55 @@ async fn run_peer(
                     other => other,
                 };
                 match message {
-                    ClientMessage::Activate { serial, independent_patches } if channel == Channel::Control => {
-                        let accepted = rill.leases.lock().unwrap().activate(&device, &id, serial);
+                    ClientMessage::Activate { serial, independent_patches, fit_handoff } if channel == Channel::Control => {
+                        let accepted = rill.leases.lock().unwrap().activate(&device, &id, serial, &gate);
                         if accepted {
                             signal = Instant::now();
+                            let probe_wait = if (1..=UNMEASURED_CAPACITY).contains(&feedback.bitrate) {
+                                Duration::ZERO
+                            } else {
+                                Duration::from_millis(450)
+                            };
+                            startup_deadline = Some(signal + probe_wait);
                             // The viewer discards its decode base when it selects a route,
                             // including a previously active peer after a short downlink outage.
                             geometry = None;
+                            announced_displays = None;
                             pinned = None;
                             detail_request = None;
+                            desktop_viewport = None;
                             viewport_changed = None;
                             settled_viewport = None;
                             patch_window = if independent_patches { 3 } else { 1 };
+                            fast_fit_since = None;
+                            supports_fit_handoff = fit_handoff;
+                            hold_video_until = None;
+                            fit_handoff_failed = false;
                             send(&channels.control, json!({"type":"active","serial":serial}));
                         }
                     }
                     ClientMessage::Deactivate if channel == Channel::Control => {
                         rill.leases.lock().unwrap().release(&device, &id);
+                    }
+                    ClientMessage::SelectDisplay { id: source } if channel == Channel::Control && device.role == Role::Control => {
+                        let mut leases = rill.leases.lock().unwrap();
+                        if !gate.closed() && leases.controls(&device, &id) && signal.elapsed() <= Duration::from_millis(2400)
+                            && rill.screen.select(&source).unwrap_or(false) {
+                            leases.held.release();
+                        }
+                    }
+                    ClientMessage::VideoViewport { size } if channel == Channel::Control && device.role == Role::View => {
+                        if size.iter().any(|value| !(1..=65_536).contains(value)) {
+                            continue;
+                        }
+                        let (legacy_limit, _, _) = Profile::Full.settings(Role::View);
+                        let wide_viewport = (size[0].max(size[1]) > legacy_limit).then_some(size);
+                        if desktop_viewport == wide_viewport { continue; }
+                        desktop_viewport = wide_viewport;
+                        set_sender(&sender, configured, device.role, desktop_viewport);
+                        next_frame = Instant::now();
+                        last_content = None;
+                        last_present = None;
                     }
                     ClientMessage::Ping { id, bytes, bandwidth_probe } if channel == Channel::Fast => {
                         signal = Instant::now();
@@ -702,9 +945,14 @@ async fn run_peer(
                             }
                         }
                     }
-                    ClientMessage::Feedback { bitrate, measured, rtt, loss, age } if channel == Channel::Fast => {
-                        feedback = Sample { bitrate: bitrate.min(8_000_000), measured, rtt: rtt.min(10_000),
+                    ClientMessage::Feedback { sequence, bitrate, measured, rtt, loss, age } if channel == Channel::Fast => {
+                        if sequence.zip(feedback.sequence).is_some_and(|(new, last)| new <= last) {
+                            continue;
+                        }
+                        feedback = Sample { received: Some(Instant::now()), sequence,
+                            bitrate: bitrate.min(8_000_000), measured, rtt: rtt.min(10_000),
                             loss: loss.clamp(0.0, 100.0), age: age.min(10_000) };
+                        feedback_changed = true;
                     }
                     ClientMessage::Focus { x, y, pinned: enabled, detail } if channel == Channel::Control || compact => {
                         if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
@@ -732,25 +980,37 @@ async fn run_peer(
                         if detail.is_some() { patches.receipt(id, detail); } else { patches.acknowledge(id); }
                     },
                     ClientMessage::Input { revision, serial, command } if device.role == Role::Control => {
-                        let reliable = !matches!(command, Input::Move { .. });
-                        if (reliable && channel != Channel::Control) || (!reliable && channel != Channel::Fast) {
+                        if !channel.carries_input(&command) {
                             continue;
                         }
                         let mut leases = rill.leases.lock().unwrap();
-                        if !leases.active(&device, &id) || signal.elapsed() > Duration::from_millis(2400) {
+                        if gate.closed() || !leases.controls(&device, &id) || signal.elapsed() > Duration::from_millis(2400) {
                             continue;
                         }
                         if matches!(command, Input::Release) {
+                            // A late unordered move must not undo the release boundary.
+                            channel.accept_input_serial(&mut input_serial, serial);
                             leases.held.release();
                             continue;
                         }
-                        if let Some(display) = geometry.filter(|display| display.revision == revision) {
-                            if reliable || serial > input_serial {
-                                input_serial = input_serial.max(serial);
-                                leases.held.apply(command, display, rill.synthetic);
+                        let target = geometry.filter(|display| input_revision == revision
+                            && (!await_overview || patches.overview_acked())
+                            && rill.screen.current().is_some_and(|frame| frame.geometry == *display && frame.captured.elapsed() < Duration::from_secs(1)));
+                        if let Input::Text { text } = command {
+                            if let Some(display) = target.filter(|_| serial > text_serial && pending_text.is_none()) {
+                                pending_text = Some((serial, leases.held.apply_text(text, display, rill.synthetic), Instant::now()));
+                            } else {
+                                send(&channels.control, json!({"type":"text_result", "serial":serial, "applied":false}));
+                            }
+                            text_serial = text_serial.max(serial);
+                            continue;
+                        }
+                        if let Some(display) = target {
+                            if channel.accept_input_serial(&mut input_serial, serial) {
+                                leases.held.apply(command.clone(), display, rill.synthetic);
                                 leases.last_input = Some(Instant::now());
                                 if let Input::Button { x, y, button: 0, down: true } = command {
-                                    rill.screen.click_test_target(x, y);
+                                    rill.screen.click_test_target(display, x, y);
                                 }
                                 match command {
                                     Input::Button { x, y, down: true, .. } | Input::Scroll { x, y, .. } => {
@@ -759,7 +1019,7 @@ async fn run_peer(
                                     }
                                     Input::Key { down: true, .. } => {
                                         let now = Instant::now();
-                                        if let Some(point) = rill.screen.frames.borrow().as_ref().and_then(|frame| frame.activity) {
+                                        if let Some(point) = rill.screen.current().and_then(|frame| frame.activity) {
                                             last_activity = Some((point, now));
                                         }
                                         next_frame = now;
@@ -774,6 +1034,17 @@ async fn run_peer(
             }
             _ = tick.tick() => {
                 let now = Instant::now();
+                if let Some((serial, receipt, started)) = &mut pending_text {
+                    let applied = match receipt.try_recv() {
+                        Ok(applied) => Some(applied),
+                        Err(oneshot::error::TryRecvError::Empty) if started.elapsed() < Duration::from_secs(4) => None,
+                        Err(_) => Some(false),
+                    };
+                    if let Some(applied) = applied {
+                        send(&channels.control, json!({"type":"text_result", "serial":*serial, "applied":applied}));
+                        pending_text = None;
+                    }
+                }
                 let failed = matches!(pc.connection_state(), PeerConnectionState::Failed | PeerConnectionState::Closed);
                 let never_connected = now.duration_since(start) > Duration::from_secs(16)
                     && channels.control.state() != DataChannelState::Open;
@@ -797,35 +1068,86 @@ async fn run_peer(
                         next_frame = now;
                     } else {
                         rill.screen.viewers.fetch_sub(1, Ordering::Relaxed);
-                        set_sender(&sender, Profile::Patches, device.role);
+                        set_sender(&sender, Profile::Patches, device.role, None);
                         configured = Profile::Patches;
                         video_since = None;
                         continue;
                     }
                 }
                 if !active { continue; }
-                if now >= next_stats {
-                    next_stats = now + Duration::from_secs(1);
-                    // The encoder's estimate can retain the last video rate while patches are active.
-                    let current_video = video_since.is_some_and(|since| now.duration_since(since) >= Duration::from_secs(3));
-                    bitrate = sample(&pc, &mut feedback, current_video).await;
-                    if let Some(cap) = rill.cap_bps { bitrate = bitrate.min(cap); }
-                    let buffered = channels.pixels.buffered_amount() as usize;
-                    if feedback.loss >= 5.0 || buffered > 3500 { patches.back_off(); }
-                    profile.update(bitrate, feedback.loss, feedback.rtt.max(feedback.age), buffered);
+                {
+                    let displays = rill.screen.displays.borrow();
+                    let selected = rill.screen.selection(&displays);
+                    if announced_displays.as_ref().is_none_or(|(old_displays, old_selected)| {
+                        *old_displays != *displays || *old_selected != selected
+                    }) && send(&channels.control, json!({
+                        "type":"displays", "displays":*displays, "selected":selected,
+                        "can_select": device.role == Role::Control,
+                    })) {
+                        announced_displays = Some((displays.clone(), selected));
+                    }
                 }
-                let captured = rill.screen.frames.borrow().clone();
+                let buffered = channels.pixels.buffered_amount() as usize;
+                if let Some(deadline) = startup_deadline {
+                    if !(feedback.fresh(now) && feedback.measured) && now < deadline { continue; }
+                    startup_deadline = None;
+                    bitrate = feedback.capacity(now, rill.cap_bps);
+                    profile.start(bitrate, feedback.loss, feedback.rtt);
+                    feedback_changed = false;
+                    video_loss = 0.0;
+                    next_stats = now + Duration::from_secs(1);
+                } else if now >= next_stats {
+                    next_stats = now + Duration::from_secs(1);
+                    let current_video = video_since.is_some_and(|since| now.duration_since(since) >= Duration::from_secs(3));
+                    video_loss = if current_video { sample_video_loss(&pc).await } else { 0.0 };
+                    bitrate = feedback.capacity(now, rill.cap_bps);
+                    let loss = feedback.loss.max(video_loss);
+                    if loss >= 5.0 || buffered > 3500 { patches.back_off(); }
+                    profile.update(bitrate, loss, feedback.rtt.max(feedback.age), buffered);
+                    feedback_changed = false;
+                } else if feedback_changed {
+                    bitrate = feedback.capacity(now, rill.cap_bps);
+                    profile.back_off(bitrate, feedback.loss.max(video_loss), feedback.rtt.max(feedback.age), buffered);
+                    feedback_changed = false;
+                }
+                let captured = rill.screen.current();
                 let current = captured.filter(|frame| frame.captured.elapsed() < Duration::from_secs(2));
                 let Some(frame) = current else {
-                    if geometry.take().is_some() {
-                        rill.leases.lock().unwrap().held.release();
+                    let interrupted = geometry.take().is_some();
+                    if interrupted && device.role == Role::Control {
+                        let mut leases = rill.leases.lock().unwrap();
+                        if leases.controls(&device, &id) { leases.held.release(); }
                     }
-                    if last_status.is_none_or(|sent: Instant| sent.elapsed() >= Duration::from_secs(1)) {
+                    if interrupted || last_status.is_none_or(|sent: Instant| sent.elapsed() >= Duration::from_secs(1)) {
                         send(&channels.control, json!({"type":"waiting"}));
                         last_status = Some(now);
                     }
                     continue;
                 };
+                let fresh_geometry = geometry != Some(frame.geometry);
+                let source_changed = previous_display.is_some_and(|previous| previous != frame.geometry);
+                if fresh_geometry {
+                    input_revision = input_revision.wrapping_add(1).max(1);
+                    if device.role == Role::Control {
+                        let mut leases = rill.leases.lock().unwrap();
+                        if leases.controls(&device, &id) { leases.held.release(); }
+                    }
+                    if source_changed {
+                        // A video frame has no source revision. First require receipt
+                        // of a patch overview carrying the new source generation.
+                        await_overview = true;
+                        fast_fit_since = None;
+                        pinned = None;
+                        detail_request = None;
+                        viewport_changed = None;
+                        settled_viewport = None;
+                        last_activity = None;
+                        motion = ScreenMotion::default();
+                    }
+                    previous_display = Some(frame.geometry);
+                } else if await_overview && patches.overview_acked() {
+                    await_overview = false;
+                }
                 let quick_updates = device.role == Role::View && patch_window > 1;
                 if cursor_sample != frame.cursor {
                     cursor_sample = frame.cursor;
@@ -834,32 +1156,78 @@ async fn run_peer(
                 let detailed_viewport = detail_request.filter(|request| request.retain && request.zoomed).map(DetailRequest::viewport);
                 let moving = quick_updates && motion.needs_video(&frame, now, detailed_viewport);
                 let copying = moving && detail_request.is_some_and(|r| r.pipeline && r.cache) && patches.move_hinted(&frame);
-                let desired = if quick_updates && (!moving || copying) { Profile::Patches } else { profile.current };
+                let fast_fit = !await_overview && quick_updates && profile.current >= Profile::Balanced
+                    && pinned.is_none() && !detail_request.is_some_and(|view| view.zoomed);
+                let fit_detail = detail_request.filter(|view| {
+                    fast_fit && supports_fit_handoff && view.rendered().is_some()
+                });
+                let was_holding_video = hold_video_until.is_some();
+                if fresh_geometry || !fast_fit {
+                    fast_fit_since = None;
+                    fit_handoff_failed = false;
+                }
+                if let Some(deadline) = hold_video_until {
+                    if fresh_geometry || fit_detail.is_none()
+                        || fit_detail.is_some_and(|view| patches.fit_refined(&frame, view)) {
+                        hold_video_until = None;
+                    } else if now >= deadline {
+                        hold_video_until = None;
+                        fit_handoff_failed = true;
+                    }
+                }
+                let unzoomed_video = if fast_fit {
+                    let since = *fast_fit_since.get_or_insert(now);
+                    // Bootstrap with video, then let a quiet screen refine with native tiles.
+                    fit_detail.is_none() || fit_handoff_failed || now.duration_since(since) < Duration::from_secs(2)
+                        || (moving && (configured != Profile::Patches || was_holding_video))
+                } else {
+                    false
+                };
+                let desired = if await_overview || quick_updates && !unzoomed_video && (!moving || copying) {
+                    Profile::Patches
+                } else { profile.current };
                 let mode_changed = configured != desired;
-                let fresh_geometry = geometry != Some(frame.geometry);
                 if fresh_geometry || mode_changed {
                     epoch = epoch.wrapping_add(1).max(1);
                     geometry = Some(frame.geometry);
-                    patches.reset();
+                    patches.reset(source_changed);
                     next_frame = now;
                     last_present = None;
                     last_content = None;
                     last_cursor = None;
                     next_cursor = now;
                     if mode_changed {
+                        hold_video_until = (!fresh_geometry && fit_detail.is_some() && desired == Profile::Patches)
+                            .then(|| now + Duration::from_secs(4));
                         video_since = (desired != Profile::Patches).then_some(now);
+                        video_loss = 0.0;
+                    }
+                    if desired > configured {
+                        let (_, _, maximum) = video_settings(desired, device.role, desktop_viewport);
+                        // Seed WebRTC's independent startup estimate from the measured link.
+                        // Keep its floor unset so it can still react to congestion.
+                        let start = (bitrate * 4 / 5).min(maximum);
+                        let _ = pc.set_bitrate(BitrateSettings {
+                            start_bitrate_bps: Some(u64::from(start)),
+                            ..Default::default()
+                        });
                     }
                     configured = desired;
-                    set_sender(&sender, configured, device.role);
+                    set_sender(&sender, configured, device.role, desktop_viewport);
                 }
-                if fresh_geometry || mode_changed || last_status.is_none_or(|sent| sent.elapsed() >= Duration::from_millis(730)) {
+                let hold_video = hold_video_until.is_some();
+                if fresh_geometry || mode_changed || hold_video != was_holding_video
+                    || last_status.is_none_or(|sent| sent.elapsed() >= Duration::from_millis(730)) {
                     let (width, height) = Patches::dimensions(&frame);
                     send(&channels.control, json!({
                         "type":"status", "mode":if configured == Profile::Patches { StreamMode::Patches } else { StreamMode::Video },
-                        "generation":epoch, "revision":frame.geometry.revision, "width":width, "height":height,
+                        "generation":epoch, "revision":input_revision, "width":width, "height":height,
                         "source_width":frame.geometry.width, "source_height":frame.geometry.height,
+                        "display":crate::screen::source_id(frame.geometry.source),
                         "tile_cache":true,"detail_pipeline":true,"keep_view_lease":device.role == Role::View,
-                        "compact_focus":device.role == Role::View,
+                        "compact_focus":device.role == Role::View, "text_input":true,
+                        "ordered_drag":device.role == Role::Control,
+                        "hold_video":hold_video,
                         "bitrate":bitrate, "rtt":feedback.rtt, "cursor":frame.cursor, "cursor_seq":cursor_seq,
                     }));
                     last_status = Some(now);
@@ -884,7 +1252,8 @@ async fn run_peer(
                     next_cursor = now + Duration::from_millis(u64::from((24_000_000 / bitrate).max(32)));
                 }
                 if now < next_frame { continue; }
-                let (max_width, fps, _) = configured.settings(device.role);
+                let (max_width, fps, _) = video_settings(configured, device.role, desktop_viewport);
+                let desktop_fit = desktop_viewport.filter(|_| configured == Profile::Full);
                 let focus = pinned.or_else(|| last_activity.filter(|(_, since)| since.elapsed() <= Duration::from_secs(2)).map(|value| value.0))
                     .or(frame.cursor).or(frame.activity).unwrap_or((0.5, 0.5));
                 if configured == Profile::Patches {
@@ -914,7 +1283,10 @@ async fn run_peer(
                                 let urgent = queued_bytes == 0 && settled_viewport == Some(view.id);
                                 patches.reading_strip(&frame, view, epoch, budget, now, urgent)
                             });
-                        let payload = strip.or_else(|| if ready { patches.next(&frame, focus, epoch, budget, quick_updates, detail_request) } else { None });
+                        // Fit refinement covers the whole visible viewport instead of just the focused window.
+                        let patch_detail = fit_detail.map(|view| DetailRequest { zoomed: true, progressive: false, ..view })
+                            .or(detail_request);
+                        let payload = strip.or_else(|| if ready { patches.next(&frame, focus, epoch, budget, quick_updates, patch_detail) } else { None });
                         if let Some(payload) = payload {
                             let queued = channels.pixels.send(&payload, true).is_ok();
                             tracing::trace!(generation=epoch, id=u32::from_le_bytes(payload[4..8].try_into().unwrap()), kind=payload[24], bytes=payload.len(), encode_and_queue_us=encode_started.elapsed().as_micros() as u64, capture_age_ms=frame.captured.elapsed().as_millis() as u64, queued, "pixel update");
@@ -935,13 +1307,15 @@ async fn run_peer(
                             let zoomed_view = detail_request.filter(|r| r.zoomed && r.rendered().is_some());
                             let regions = if let Some(view) = zoomed_view {
                                 [Some(view.viewport()), None, None]
+                            } else if fast_fit {
+                                [None; 3]
                             } else if device.role == Role::View {
                                 [detail_request.filter(|request| request.zoomed).map(DetailRequest::viewport).or(pinned_region),
                                     frame.focused_window, frame.mouse_radius()]
                             } else {
                                 [pinned_region.or_else(|| (configured == Profile::Economy).then(|| Region::around(focus, 0.2, 0.2))), None, None]
                             };
-                            video.capture_frame(&to_video(&frame, max_width, &regions, detail_request, &mut rgba));
+                            video.capture_frame(&to_video(&frame, max_width, &regions, detail_request, desktop_fit, &mut rgba));
                             last_content = content;
                             last_video = Some(now);
                         }
@@ -956,12 +1330,25 @@ async fn run_peer(
     if path_live {
         rill.screen.viewers.fetch_sub(1, Ordering::Relaxed);
     }
+    rill.leases.lock().unwrap().release(&device, &id);
     pc.close();
 }
 
-fn set_sender(sender: &RtpSender, profile: Profile, role: Role) {
+fn video_settings(profile: Profile, role: Role, desktop_viewport: Option<[u32; 2]>) -> (u32, u32, u32) {
+    let (limit, fps, rate) = profile.settings(role);
+    if profile == Profile::Full && role == Role::View
+        && desktop_viewport.is_some_and(|[w, h]| w.max(h) > limit)
+    {
+        (1920, fps, 4_000_000)
+    } else {
+        (limit, fps, rate)
+    }
+}
+
+fn set_sender(sender: &RtpSender, profile: Profile, role: Role, desktop_viewport: Option<[u32; 2]>) {
     let mut params = sender.parameters();
-    let (_, fps, rate) = profile.settings(role);
+    params.set_degradation_preference(DegradationPreference::MaintainResolution);
+    let (_, fps, rate) = video_settings(profile, role, desktop_viewport);
     for encoding in &mut params.encodings {
         encoding.active = profile != Profile::Patches;
         encoding.max_framerate = Some(fps as f64);
@@ -970,45 +1357,18 @@ fn set_sender(sender: &RtpSender, profile: Profile, role: Role) {
     let _ = sender.set_parameters(params);
 }
 
-async fn sample(pc: &PeerConnection, feedback: &mut Sample, sending_video: bool) -> u32 {
-    let mut estimate = None;
+async fn sample_video_loss(pc: &PeerConnection) -> f64 {
+    // The sender's bandwidth estimate depends on the current media profile and can
+    // stay low on quiet screens. Capacity comes from the viewer's data-channel probes.
+    let mut loss = 0.0_f64;
     if let Ok(stats) = pc.get_stats().await {
-        let selected = stats.iter().find_map(|stat| match stat {
-            RtcStats::Transport(transport) => {
-                Some(transport.transport.selected_candidate_pair_id.as_str())
-            }
-            _ => None,
-        });
         for stat in &stats {
-            match stat {
-                RtcStats::CandidatePair(pair) if selected == Some(pair.rtc.id.as_str()) => {
-                    let data = &pair.candidate_pair;
-                    if sending_video && data.available_outgoing_bitrate > 0.0 {
-                        estimate = Some(data.available_outgoing_bitrate as u32);
-                    }
-                    if data.current_round_trip_time > 0.0 {
-                        feedback.rtt = (data.current_round_trip_time * 1000.0) as u32;
-                    }
-                }
-                RtcStats::RemoteInboundRtp(report) if sending_video => {
-                    feedback.loss = feedback
-                        .loss
-                        .max(report.remote_inbound.fraction_lost * 100.0);
-                }
-                _ => {}
+            if let RtcStats::RemoteInboundRtp(report) = stat {
+                loss = loss.max(report.remote_inbound.fraction_lost * 100.0);
             }
         }
     }
-    let available = estimate.unwrap_or(if feedback.bitrate > 0 {
-        feedback.bitrate
-    } else {
-        300_000
-    });
-    if (feedback.measured || feedback.rtt >= 420) && feedback.bitrate > 0 {
-        available.min(feedback.bitrate)
-    } else {
-        available
-    }
+    loss
 }
 
 fn to_video(
@@ -1016,15 +1376,35 @@ fn to_video(
     maximum: u32,
     regions: &[Option<Region>],
     detail: Option<DetailRequest>,
+    desktop_viewport: Option<[u32; 2]>,
     rgba: &mut Vec<u8>,
 ) -> VideoFrame<I420Buffer> {
-    let rendered = detail.and_then(DetailRequest::rendered);
-    let (width, height) = patches::fit_viewer(
-        frame.geometry.width,
-        frame.geometry.height,
-        maximum,
-        rendered,
-    );
+    let detail_size = detail.and_then(DetailRequest::rendered);
+    let rendered = detail_size.or(desktop_viewport);
+    let fit = |limit, size| patches::fit_viewer(frame.geometry.width, frame.geometry.height, limit, size);
+    let (mut width, mut height) = fit(maximum, rendered);
+    if detail_size.is_none() && desktop_viewport.is_some() {
+        // A tall or narrow viewport can have a large edge but little room for the source aspect.
+        let (baseline, _, _) = Profile::Full.settings(Role::View);
+        let (min_width, min_height) = fit(maximum.min(baseline), None);
+        width = width.max(min_width);
+        height = height.max(min_height);
+    }
+    let covers_screen = regions.iter().flatten().any(|region| {
+        region.left == 0.0 && region.top == 0.0 && region.right == 1.0 && region.bottom == 1.0
+    });
+    let soften_background = width >= 80 && height >= 80 && regions.iter().any(Option::is_some) && !covers_screen;
+    let source_size = frame.pixels.dimensions();
+    if !soften_background && near_native_scale(source_size, (width, height)) {
+        let mut source = rgb_to_i420(&frame.pixels, rgba);
+        let buffer = if source_size == (width, height) {
+            source
+        } else {
+            source.scale(width as i32, height as i32)
+        };
+        return VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+    }
+
     let zoomed_view = rendered.is_some() && detail.is_some_and(|r| r.zoomed);
     let rgb = if frame.pixels.dimensions() == (width, height) {
         Cow::Borrowed(frame.pixels.as_ref())
@@ -1036,36 +1416,44 @@ fn to_video(
             FilterType::Triangle,
         ))
     };
-    let covers_screen = regions.iter().flatten().any(|region| {
-        region.left == 0.0 && region.top == 0.0 && region.right == 1.0 && region.bottom == 1.0
-    });
-    let rgb =
-        if width >= 80 && height >= 80 && regions.iter().any(Option::is_some) && !covers_screen {
-            let (w, h) = if zoomed_view {
-                patches::fit(width, height, 96)
-            } else {
-                (width / 2, height / 2)
-            };
-            let reduced = resize(rgb.as_ref(), w, h, FilterType::Triangle);
-            let mut background = resize(&reduced, width, height, FilterType::Triangle);
-            for region in regions.iter().flatten() {
-                let left = (region.left * width as f32) as u32;
-                let top = (region.top * height as f32) as u32;
-                let right = (region.right * width as f32).ceil() as u32;
-                let bottom = (region.bottom * height as f32).ceil() as u32;
-                let foreground =
-                    crop_imm(rgb.as_ref(), left, top, right - left, bottom - top).to_image();
-                overlay(
-                    &mut background,
-                    &foreground,
-                    i64::from(left),
-                    i64::from(top),
-                );
-            }
-            Cow::Owned(background)
-        } else {
-            rgb
-        };
+    if !soften_background {
+        return VideoFrame::new(VideoRotation::VideoRotation0, rgb_to_i420(&rgb, rgba));
+    }
+    let (w, h) = if zoomed_view {
+        patches::fit(width, height, 96)
+    } else {
+        (width / 2, height / 2)
+    };
+    let reduced = resize(rgb.as_ref(), w, h, FilterType::Triangle);
+    let mut background = resize(&reduced, width, height, FilterType::Triangle);
+    for region in regions.iter().flatten() {
+        let left = (region.left * width as f32) as u32;
+        let top = (region.top * height as f32) as u32;
+        let right = (region.right * width as f32).ceil() as u32;
+        let bottom = (region.bottom * height as f32).ceil() as u32;
+        let foreground = crop_imm(rgb.as_ref(), left, top, right - left, bottom - top).to_image();
+        overlay(&mut background, &foreground, i64::from(left), i64::from(top));
+    }
+    VideoFrame::new(VideoRotation::VideoRotation0, rgb_to_i420(&background, rgba))
+}
+
+fn near_native_scale(source: (u32, u32), encoded: (u32, u32)) -> bool {
+    // Stronger native downscales can lose small glyph strokes. Keep the RGB
+    // triangle filter below 90% of the source size on either axis.
+    u64::from(encoded.0) * 10 >= u64::from(source.0) * 9
+        && u64::from(encoded.1) * 10 >= u64::from(source.1) * 9
+}
+
+#[test]
+fn native_scaler_is_limited_to_near_source_resolution() {
+    assert!(near_native_scale((1920, 1080), (1920, 1080)));
+    assert!(near_native_scale((1920, 1080), (1768, 992)));
+    assert!(!near_native_scale((1920, 1080), (1080, 604)));
+    assert!(!near_native_scale((1920, 1080), (1768, 950)));
+}
+
+fn rgb_to_i420(rgb: &image::RgbImage, rgba: &mut Vec<u8>) -> I420Buffer {
+    let (width, height) = rgb.dimensions();
     rgba.clear();
     rgba.reserve(width as usize * height as usize * 4);
     rgba.extend(
@@ -1087,5 +1475,5 @@ fn to_video(
         width as i32,
         height as i32,
     );
-    VideoFrame::new(VideoRotation::VideoRotation0, i420)
+    i420
 }

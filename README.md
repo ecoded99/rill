@@ -1,10 +1,10 @@
 # Rill
 
-Rill shares a Windows desktop with paired Windows controllers and Android viewers. It starts with WebRTC video and switches to independent WebP updates when the connection slows. Windows controllers can move the pointer and type. Android viewers can pan and zoom. The host prioritizes the pointer, recent input, or a pinned area.
+Rill shares a Windows desktop with paired Windows and Android devices. It uses WebRTC video on capable links and can stream independent WebP updates when the connection slows. Devices paired with a full-control invitation can move the pointer and type. Viewing grants allow pan and zoom. The host prioritizes the pointer, recent input, or a pinned area.
 
-Viewers that support independent updates also use WebP for small changes on fast links. Wide motion uses video, with an encoder ceiling of 1.6 Mbps for a viewing grant. On Android, **kbps in** measures received transport payload. [WebRTC statistics](https://www.w3.org/TR/webrtc-stats/)
+Viewers that support independent updates also use WebP for small changes on fast links. Wide motion uses video. A large desktop viewer can request higher resolution and a higher encoder ceiling on a fast viewing link. On Android, **kbps in** measures received transport payload. [WebRTC statistics](https://www.w3.org/TR/webrtc-stats/)
 
-The Android viewer starts with a fast preview. The host then sends sharper tiles around the mouse and in the focused Windows window. When you zoom in, Rill sharpens the visible area starting near the center. Animation elsewhere on the desktop can continue while those pixels sharpen. The rate of refinement depends on available bandwidth.
+The Android viewer starts with video when the link supports it and uses patches on constrained links. On a quiet fast link, the viewer keeps showing video until the sharper tiles are ready. When you zoom in, Rill sharpens the visible area starting near the center. Animation elsewhere on the desktop can continue while those pixels sharpen. The rate of refinement depends on available bandwidth.
 
 Panning or zooming reuses detail already on the phone. The host sends newly visible tiles, replacements for changed pixels, and finer samples where the new zoom needs them. The phone can also reuse offscreen tiles when you pan back. The cache has a 32 MiB pixel budget. A new capture generation or connection resets the delivery records. During an interruption the viewer can continue displaying the last sharp image.
 
@@ -15,12 +15,18 @@ On supported Windows displays, Desktop Duplication supplies move and dirty recta
 ## Connect your devices
 
 1. Install Rill on the Windows host. In **Share this PC**, check the detected Tailscale IP and start sharing. Choose the monitor to share.
-2. Choose **Windows controller** or **Android viewer** to create a five-minute pairing invitation. Paste it into the other Windows app or scan the QR code in the Android viewer.
+2. Choose **Full control** or **Android viewer** to create a five-minute pairing invitation. Paste the code into Rill or scan its QR code in the Android app.
 3. Choose the paired PC to connect again. **Revoke** ends that device's access. **Stop sharing** ends all sessions and turns off sharing at the next boot.
 
 On Android, tap a paired PC to open its desktop. A single bar sits below the desktop in portrait and above it in landscape. Tap the desktop to hide or bring back the bar. **Fit** shows the whole desktop. **Fill** covers the available space and lets you pan to the rest. Pinch to zoom, drag to pan, or double-tap a spot to zoom in and double-tap again to return to Fit. The **⋯** menu contains connection details, **Disconnect**, and any zoom or sizing controls that do not fit in a narrow window.
 
+With a full-control grant, choose **Use as touchpad** in **⋯**. Slide one finger to move the pointer, tap to click, or tap with two fingers to right-click. Slide two fingers to scroll. Hold briefly before moving one finger to drag, or use **Hold left button** and **Drop**. Press Android Back to reopen hidden controls in touchpad mode. Tap **Show keyboard** in the viewer toolbar to type with your Android keyboard while the remote screen stays visible. Text goes to the focused Windows app as you type or paste. If Windows cannot confirm text, use **Copy unconfirmed text** to recover it. Hardware keys and shortcuts work with the keyboard open or in touchpad mode.
+
+The desktop viewer's display picker and Android's **Shared display** menu can switch between a single monitor and **All displays**. The active full-control device or the host can change the shared source. Viewing sessions follow that choice.
+
 The machine-wide Windows installer registers a console broker and a separate network service. Once you start sharing through the service, Rill saves the host configuration for the next boot. Windows handles sign-in and unlock on the physical console. The host needs to be powered on, Windows needs a working network, and the Tailscale path needs [Run unattended](https://tailscale.com/docs/how-to/run-unattended). Use a test PC for the first reboot and unlock trial.
+
+Windows Firewall saves application rules for a full executable path and network profile. A host built in another worktree can therefore need separate approval. Reusing the same installed path lets upgrades match that rule. The signed-in phone-sharing script prefers the installed Rill host. Set `RILL_PHONE_HOST_EXE` to test a specific build and keep that override when refreshing or stopping it. [Windows Firewall rules](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/rules)
 
 With the phone connected to the network you want to test, run `tailscale ping <phone-name>` on the PC. A publicly routed or local IP endpoint in the reply indicates a direct path. `via DERP` indicates a Tailscale relay. If the path stays on DERP, run `tailscale netcheck` on the PC. On a router with a reachable public IPv4 address, forwarding Tailscale's actual UDP listening port to the PC can improve the chance of a direct connection. Tailscale on Windows defaults to UDP 41641. A Kamatera relay can help when direct UDP is unavailable and its route is faster than DERP. [Tailscale connection types](https://tailscale.com/docs/reference/connection-types) and [Tailscale firewall ports](https://tailscale.com/docs/reference/faq/firewall-ports).
 
@@ -39,6 +45,7 @@ When both routes are available, the client starts with the first reachable one. 
 
 - Windows x64 uses Rust, MSVC 14.50 or later, clang-cl, Node.js, and the Windows SDK. Run [scripts/build-windows.ps1](scripts/build-windows.ps1) from a Visual Studio developer shell. The script uses a short Cargo target path and links the C++ runtime statically.
 - Android uses JDK 17 and Android SDK 36. From `android`, set `ANDROID_HOME` or configure `sdk.dir` in `local.properties`, then run `.\gradlew.bat :app:assembleDebug`. The installable preview APK is in `app/build/outputs/apk/debug`.
+- `scripts/test-oneplus.py` uses the dedicated OnePlus and a synthetic host. It reuses one saved test identity per role across worktrees and accepts `--role control` for full-control fixtures. The runner refuses to use an unrelated open viewer.
 - Build the relay with the Compose command above, or use `cargo build --locked --release -p rill-relay`.
 
 ## Verification
@@ -47,7 +54,9 @@ Run `cargo test --locked --release -p rill-protocol -p rill-host` for adaptation
 
 The Windows lab uses a synthetic desktop with a clickable color target. From the project root, build `rill-host`, run `npm.cmd --prefix desktop ci`, and start `npm.cmd --prefix desktop run dev -- --port 5173 --strictPort`. In a second shell, run `node scripts/test-weak-link.cjs network`. The script uses installed Microsoft Edge and forwards the encrypted WebRTC datagrams through two local UDP sockets. It applies the bandwidth limit and packet loss in each direction, with 300 ms of base round-trip delay. Set `RILL_TEST_HOST_EXE` if the host executable is outside the workspace build directory, or `RILL_TEST_IP` to choose a different local IPv4 interface.
 
-Run the same script with `freshness` to verify that the last image stays marked stale until a new one arrives, or `permissions` to check that a viewing grant cannot control the host and a used invite cannot pair a second device.
+Run the same script with `freshness` to verify that the last image stays marked stale until a new one arrives, or `permissions` to check that a viewing grant cannot control the host and a used invite cannot pair a second device. These direct tests skip the Node UDP shaper. Rill and the browser still use WebRTC sockets for the session.
+
+The Windows lab and signed-in phone launcher check existing firewall policy before starting a host. The check looks for enabled inbound application allows for the host's exact path, TCP and UDP, and each active firewall profile. WebRTC chooses listening ports and interfaces at runtime, so the check requires rules that cover those dynamic binds. Shaped tests also check inbound UDP for the Node executable. Reuse an approved build path with `RILL_TEST_HOST_EXE` for the desktop lab or `--host` for the Android runner. A physical phone still receives media over LAN even when ADB carries signaling. [Windows Firewall application notifications](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/filter-origin-documentation)
 
 | Release test | Expected result |
 |---|---|
@@ -67,7 +76,7 @@ Run the same script with `freshness` to verify that the last image stays marked 
 | Clean link restored at 1 Mbps | Video resumed in 28–29 seconds. |
 | Viewing grant and pairing reuse | The host ignored input from the viewing grant and rejected reuse of its invitation. |
 | Windows preview app | The built app paired through its native bridge, rendered screen updates, and zoomed. |
-| Android 16 emulator | View-only playback and fullscreen passed. The live view was confirmed four seconds after changing the default network from Wi-Fi to cellular. The app refused a Windows controller invitation. |
+| Android 16 emulator on the original view-only build | View-only playback and fullscreen passed. The live view was confirmed four seconds after changing the default network from Wi-Fi to cellular. |
 | Linux relay | The container passed signaling and TURN credential issuance checks. |
 
 Physical Windows sign-in after reboot, physical Android Wi-Fi/cellular handoff, and failover between real Tailscale and Kamatera endpoints require field tests.

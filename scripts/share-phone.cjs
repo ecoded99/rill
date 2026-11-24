@@ -1,8 +1,9 @@
 const { execFileSync, spawn } = require("node:child_process");
-const { existsSync, mkdirSync, readFileSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } = require("node:fs");
 const { join, resolve } = require("node:path");
 const { createInterface } = require("node:readline");
 const { setTimeout: pause } = require("node:timers/promises");
+const checkLabFirewall = require("./check-lab-firewall.cjs");
 
 const root = resolve(__dirname, "..");
 const output = join(root, "output");
@@ -11,8 +12,9 @@ const state = join(process.env.LOCALAPPDATA, "RillPhoneHost");
 const activeFile = join(state, "launcher.json");
 const installedHost = join(process.env.ProgramFiles, "Rill", "rill-host.exe");
 const workspaceHost = join(root, "target", "release", "rill-host.exe");
-// Windows Firewall allows the workspace build on this PC.
-const host = existsSync(workspaceHost) ? workspaceHost : installedHost;
+const overrideHost = process.env.RILL_PHONE_HOST_EXE;
+const selectedHost = overrideHost ? resolve(overrideHost) : existsSync(installedHost) ? installedHost : workspaceHost;
+const host = existsSync(selectedHost) ? realpathSync(selectedHost) : selectedHost;
 const tailscale = join(process.env.ProgramFiles, "Tailscale", "tailscale.exe");
 const port = 35833;
 
@@ -25,7 +27,7 @@ function currentHost() {
   const json = execFileSync("powershell.exe", ["-NoProfile", "-Command", filter], { windowsHide: true, encoding: "utf8" }).trim();
   if (!json) return null;
   const processInfo = JSON.parse(json);
-  return [workspaceHost, installedHost].some(exe => processInfo.ExecutablePath?.toLowerCase() === exe.toLowerCase())
+  return [host, installedHost, workspaceHost].some(exe => processInfo.ExecutablePath?.toLowerCase() === exe.toLowerCase())
     && processInfo.CommandLine?.toLowerCase().includes(state.toLowerCase())
     ? record : null;
 }
@@ -40,21 +42,29 @@ async function main() {
     console.log("Signed-in sharing is already running. Open " + qrFile + " or use --refresh for a new code.");
     return;
   }
-  if (running) {
-    process.kill(running.pid);
-    await pause(800);
-  }
   if (mode === "--stop") {
+    if (running) {
+      process.kill(running.pid);
+      await pause(800);
+    }
     console.log("Signed-in sharing is off.");
     return;
   }
-  if (!existsSync(host)) throw Error("Build or install Rill on this Windows PC first.");
+  if (!existsSync(host)) {
+    throw Error(overrideHost ? "RILL_PHONE_HOST_EXE does not point to a host executable."
+      : "Build or install Rill on this Windows PC first.");
+  }
   if (!existsSync(tailscale)) throw Error("Install and connect Tailscale on this Windows PC first.");
   const ip = execFileSync(tailscale, ["ip", "-4"], { windowsHide: true, encoding: "utf8" }).trim();
   if (!/^100\.(6[4-9]|[78][0-9]|9[0-9]|1[01][0-9]|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(ip)) {
     throw Error("Connect Tailscale on this Windows PC first.");
   }
   const { toFile } = require(require.resolve("qrcode", { paths: [join(root, "desktop")] }));
+  checkLabFirewall(host);
+  if (running) {
+    process.kill(running.pid);
+    await pause(800);
+  }
   mkdirSync(state, { recursive: true });
   mkdirSync(output, { recursive: true });
   const child = spawn(host, ["--tailscale", "--port", String(port), "--state", state, "--view-invite"], {

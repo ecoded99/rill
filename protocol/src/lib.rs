@@ -272,7 +272,7 @@ pub struct AdaptiveProfile {
 impl Default for AdaptiveProfile {
     fn default() -> Self {
         Self {
-            current: Profile::Economy,
+            current: Profile::Patches,
             good_samples: 0,
             upgrade: None,
             patch_bandwidth: 75_000,
@@ -281,8 +281,15 @@ impl Default for AdaptiveProfile {
 }
 
 impl AdaptiveProfile {
-    /// Sample once a second. Lower quality immediately and require four consistent samples to raise it.
-    pub fn update(&mut self, bps: u32, loss_percent: f64, delay_ms: u32, queue_bytes: usize) {
+    pub fn start(&mut self, bps: u32, loss_percent: f64, rtt_ms: u32) {
+        *self = Self::default();
+        let (target, constrained) = self.target(bps, loss_percent, rtt_ms, 0);
+        if !constrained {
+            self.current = target;
+        }
+    }
+
+    fn target(&mut self, bps: u32, loss_percent: f64, delay_ms: u32, queue_bytes: usize) -> (Profile, bool) {
         let constrained = loss_percent >= 8.0 || delay_ms >= 900 || queue_bytes > 10_000;
         let effective_bitrate = if constrained {
             bps.saturating_mul(50) / 100
@@ -290,19 +297,32 @@ impl AdaptiveProfile {
             bps
         };
         self.patch_bandwidth = (effective_bitrate * 7 / 10).clamp(8_000, 128_000);
-        let target = Profile::from_bitrate(effective_bitrate);
+        (Profile::from_bitrate(effective_bitrate), constrained)
+    }
+
+    /// Apply fresh congestion feedback between the periodic upgrade samples.
+    pub fn back_off(&mut self, bps: u32, loss_percent: f64, delay_ms: u32, queue_bytes: usize) {
+        let (target, constrained) = self.target(bps, loss_percent, delay_ms, queue_bytes);
+        if target <= self.current || constrained {
+            self.current = self.current.min(target);
+            self.good_samples = 0;
+            self.upgrade = None;
+        }
+    }
+
+    /// Require four consistent periodic samples to raise quality during a session.
+    pub fn update(&mut self, bps: u32, loss_percent: f64, delay_ms: u32, queue_bytes: usize) {
+        let (target, constrained) = self.target(bps, loss_percent, delay_ms, queue_bytes);
         if target < self.current {
             self.current = target;
             self.good_samples = 0;
             self.upgrade = None;
         } else if target > self.current && !constrained {
-            if self.upgrade != Some(target) {
-                self.upgrade = Some(target);
-                self.good_samples = 0;
-            }
+            let supported = self.upgrade.map_or(target, |previous| previous.min(target));
+            self.upgrade = Some(supported);
             self.good_samples += 1;
             if self.good_samples >= 4 {
-                self.current = target;
+                self.current = supported;
                 self.good_samples = 0;
                 self.upgrade = None;
             }
@@ -316,6 +336,43 @@ impl AdaptiveProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_uses_capacity_but_recovery_requires_sustained_feedback() {
+        let mut profile = AdaptiveProfile::default();
+        profile.start(128_000, 0.0, 0);
+        assert_eq!(profile.current, Profile::Patches);
+        profile.start(5_000_000, 8.0, 300);
+        assert_eq!(profile.current, Profile::Patches);
+        profile.start(5_000_000, 0.0, 20);
+        assert_eq!(profile.current, Profile::Full);
+        profile.back_off(32_000, 0.0, 300, 0);
+        assert_eq!(profile.current, Profile::Patches);
+        assert_eq!(profile.patch_bandwidth, 22_400);
+        for _ in 0..8 {
+            profile.back_off(1_000_000, 0.0, 20, 0);
+        }
+        assert_eq!(profile.current, Profile::Patches);
+        for _ in 0..4 {
+            profile.update(1_000_000, 0.0, 20, 0);
+        }
+        assert_eq!(profile.current, Profile::Balanced);
+    }
+
+    #[test]
+    fn recovering_link_can_upgrade_while_capacity_rises() {
+        let mut profile = AdaptiveProfile::default();
+        for rate in [350_000, 800_000, 700_000] {
+            profile.update(rate, 0.0, 30, 0);
+        }
+        assert_eq!(profile.current, Profile::Patches);
+        profile.update(900_000, 0.0, 30, 0);
+        assert_eq!(profile.current, Profile::Economy);
+        for _ in 0..4 {
+            profile.update(900_000, 0.0, 30, 0);
+        }
+        assert_eq!(profile.current, Profile::Balanced);
+    }
 
     #[test]
     fn weak_link_drops_fast_and_recovers_after_four_samples() {

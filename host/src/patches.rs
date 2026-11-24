@@ -318,8 +318,15 @@ impl Patches {
             .as_ref()
             .is_some_and(|base| crate::movement::hinted(&base.frame, frame))
     }
-    pub fn reset(&mut self) {
+    pub fn overview_acked(&self) -> bool {
+        self.overview
+    }
+
+    pub fn reset(&mut self, source_changed: bool) {
         self.overview = false;
+        if source_changed {
+            self.preview = None;
+        }
         self.baseline.clear();
         self.displayed.clear();
         self.pending.clear();
@@ -524,6 +531,21 @@ impl Patches {
 
     pub fn dimensions(frame: &Frame) -> (u32, u32) {
         fit(frame.geometry.width, frame.geometry.height, 480)
+    }
+
+    pub fn fit_refined(&self, frame: &Frame, request: DetailRequest) -> bool {
+        self.overview
+            && self.base_ack == self.base_sent
+            && self.detail.request == request.id
+            && self.detail.pending.is_empty()
+            && self.detail_base.as_ref().is_some_and(|base| {
+                self.detail.completed.is_some_and(|scene| scene.content == base.content)
+                    && base.frame.geometry == frame.geometry
+                    && match (&base.frame.damage, &frame.damage) {
+                        (Some(old), Some(new)) => old.serial == new.serial,
+                        _ => base.frame.pixels.as_raw() == frame.pixels.as_raw(),
+                    }
+            })
     }
 
     pub fn ready(&mut self, now: Instant, rtt_ms: u32, window: usize) -> bool {
@@ -844,7 +866,7 @@ impl Patches {
         // Native refinement has its own budget and still reaches source resolution.
         let preview_limit = if followup {
             (bps as usize / 80).saturating_sub(128).clamp(320, 900)
-        } else if coherent && retaining {
+        } else if retaining || bps < 128_000 {
             (bps as usize / 40)
                 .saturating_sub(180)
                 .clamp(320, MAX_PATCH)
@@ -1728,6 +1750,7 @@ mod tests {
                     width,
                     height,
                     revision: 1,
+                    source: crate::screen::AUTO_DISPLAY,
                 },
                 pixels: pixels.into(),
                 damage: None,
@@ -1767,6 +1790,31 @@ mod tests {
                 field(data, 44),
             )),
         );
+    }
+
+    #[test]
+    fn fit_handoff_waits_for_acknowledged_detail_of_the_current_view() {
+        let (frame, mut request) = pipeline_fixture(RgbImage::from_pixel(128, 128, Rgb([24, 55, 96])));
+        request.render_size = Some([96, 96]);
+        let mut patches = Patches::default();
+        let next = |p: &mut Patches| p.next(&frame, (0.5, 0.5), 1, 480_000, true, Some(request));
+
+        let base = next(&mut patches).unwrap();
+        assert!(!patches.fit_refined(&frame, request));
+        patches.acknowledge(field(&base, 4));
+        let tile = next(&mut patches).unwrap();
+        assert_eq!(field(&tile, 52), 1);
+        assert!(!patches.fit_refined(&frame, request));
+        detail_ack(&mut patches, &tile);
+        assert!(next(&mut patches).is_none());
+        assert!(patches.fit_refined(&frame, request));
+
+        let newer_request = DetailRequest { id: request.id + 1, ..request };
+        assert!(!patches.fit_refined(&frame, newer_request));
+        let (changed, _) = pipeline_fixture(RgbImage::from_pixel(128, 128, Rgb([9, 8, 7])));
+        assert!(!patches.fit_refined(&changed, request));
+        patches.reset(false);
+        assert!(!patches.fit_refined(&frame, request));
     }
 
     #[test]
@@ -2342,6 +2390,7 @@ mod tests {
                 width: 320,
                 height: 160,
                 revision: 1,
+                source: crate::screen::AUTO_DISPLAY,
             },
             pixels: RgbImage::from_pixel(320, 160, Rgb([22, 182, 130])).into(),
             damage: None,
@@ -2380,6 +2429,7 @@ mod tests {
                 width: 240,
                 height: 160,
                 revision: 1,
+                source: crate::screen::AUTO_DISPLAY,
             },
             pixels: RgbImage::new(240, 160).into(),
             damage: None,
@@ -2435,6 +2485,7 @@ mod tests {
                 width: 512,
                 height: 256,
                 revision: 1,
+                source: crate::screen::AUTO_DISPLAY,
             },
             pixels: RgbImage::from_pixel(512, 256, Rgb([245, 220, 215])).into(),
             damage: None,
@@ -2511,6 +2562,7 @@ mod tests {
                     width: 2048,
                     height: 256,
                     revision: 1,
+                    source: crate::screen::AUTO_DISPLAY,
                 },
                 pixels: pixels.into(),
                 damage: None,
@@ -2633,6 +2685,7 @@ mod tests {
                 width,
                 height,
                 revision: 1,
+                source: crate::screen::AUTO_DISPLAY,
             },
             pixels: RgbImage::new(width, height).into(),
             damage: None,
@@ -2715,6 +2768,7 @@ mod tests {
                     width: 512,
                     height: 256,
                     revision: 1,
+                    source: crate::screen::AUTO_DISPLAY,
                 },
                 pixels: pixels.into(),
                 damage: None,
@@ -2789,6 +2843,7 @@ mod tests {
                     width: 512,
                     height: 256,
                     revision: 1,
+                    source: crate::screen::AUTO_DISPLAY,
                 },
                 pixels: pixels.into(),
                 damage: None,

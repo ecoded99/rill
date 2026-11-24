@@ -1,0 +1,97 @@
+package app.rill.viewer
+
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.PointerInputChange
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TouchpadGestureTest {
+    private data class Finger(val id: Long, val x: Float, val y: Float = 0f, val pressed: Boolean = true)
+
+    private class Sequence {
+        private var previous = emptyMap<Long, PointerInputChange>()
+        val gesture = TouchpadGesture(changes(0, Finger(1, 0f)).single(), 10f, 500, 26f)
+
+        private fun changes(time: Long, vararg fingers: Finger): List<PointerInputChange> = fingers.map { finger ->
+            val old = previous[finger.id]
+            val position = Offset(finger.x, finger.y)
+            PointerInputChange(PointerId(finger.id), time, position, finger.pressed, 1f,
+                old?.uptimeMillis ?: time, old?.position ?: position, old?.pressed ?: false, false)
+        }.also { previous = it.associateBy { change -> change.id.value } }
+
+        fun frame(time: Long, vararg fingers: Finger, consumed: Boolean = false): TouchpadAction? {
+            val changes = changes(time, *fingers)
+            if (consumed) changes.forEach { it.consume() }
+            return gesture.update(changes)
+        }
+    }
+
+    @Test fun jitterWithinSlopStillTaps() {
+        val sequence = Sequence()
+        assertNull(sequence.frame(20, Finger(1, 5f)))
+        assertNull(sequence.frame(40, Finger(1, -5f)))
+        assertNull(sequence.frame(60, Finger(1, 5f)))
+        assertEquals(TouchpadAction.Click(0), sequence.frame(80, Finger(1, 0f, pressed = false)))
+    }
+
+    @Test fun intentionalMoveIncludesSlopAndFinalPosition() {
+        val sequence = Sequence()
+        assertNull(sequence.frame(20, Finger(1, 8f)))
+        assertEquals(TouchpadAction.Move(Offset(12f, 0f)), sequence.frame(40, Finger(1, 12f)))
+        assertEquals(TouchpadAction.Move(Offset(9f, 0f)), sequence.frame(60, Finger(1, 21f, pressed = false)))
+    }
+
+    @Test fun cancelledLongOrDisplacedLiftCannotClick() {
+        val cancelled = Sequence()
+        assertNull(cancelled.frame(40, Finger(1, 0f, pressed = false), consumed = true))
+        assertTrue(cancelled.gesture.cancelled)
+        assertNull(Sequence().frame(600, Finger(1, 0f, pressed = false)))
+        assertNull(Sequence().frame(40, Finger(1, 30f, pressed = false)))
+    }
+
+    @Test fun holdThenMoveStartsDragAndAddingAContactCancelsIt() {
+        val sequence = Sequence()
+        assertEquals(TouchpadAction.Move(Offset(12f, 0f), startDrag = true), sequence.frame(520, Finger(1, 12f)))
+        assertNull(sequence.frame(550, Finger(1, 12f), Finger(2, 50f)))
+        assertTrue(sequence.gesture.cancelled)
+        assertNull(sequence.frame(570, Finger(1, 12f, pressed = false), Finger(2, 50f, pressed = false)))
+    }
+
+    @Test fun overlappingTwoFingerTapRightClicksButReplacingAContactDoesNot() {
+        val tap = Sequence()
+        assertNull(tap.frame(20, Finger(2, 50f), Finger(1, 0f)))
+        assertNull(tap.frame(40, Finger(1, 0f), Finger(2, 50f, pressed = false)))
+        assertEquals(TouchpadAction.Click(2), tap.frame(60, Finger(1, 0f, pressed = false)))
+
+        val replacement = Sequence()
+        assertNull(replacement.frame(20, Finger(1, 0f), Finger(2, 50f)))
+        assertNull(replacement.frame(40, Finger(1, 0f, pressed = false), Finger(2, 50f)))
+        assertNull(replacement.frame(60, Finger(2, 50f), Finger(3, 75f)))
+        assertTrue(replacement.gesture.cancelled)
+
+        val handoff = Sequence()
+        assertNull(handoff.frame(20, Finger(1, 0f, pressed = false), Finger(2, 50f)))
+        assertTrue(handoff.gesture.cancelled)
+    }
+
+    @Test fun parallelScrollKeepsRemainderAndStopsWhenOneFingerLifts() {
+        val sequence = Sequence()
+        assertNull(sequence.frame(20, Finger(1, 0f), Finger(2, 50f)))
+        assertEquals(TouchpadAction.Scroll(120), sequence.frame(40, Finger(2, 50f, 40f), Finger(1, 0f, 40f)))
+        assertEquals(TouchpadAction.Scroll(120), sequence.frame(60, Finger(1, 0f, 52f), Finger(2, 50f, 52f)))
+        assertNull(sequence.frame(80, Finger(1, 0f, 90f), Finger(2, 50f, 52f, false)))
+        assertNull(sequence.frame(100, Finger(1, 0f, 90f, false)))
+    }
+
+    @Test fun symmetricAndMovingPinchesProduceNeitherScrollNorClick() {
+        for (pan in listOf(0f, 40f)) {
+            val sequence = Sequence()
+            assertNull(sequence.frame(20, Finger(1, 0f), Finger(2, 50f)))
+            assertNull(sequence.frame(40, Finger(1, -24f, pan), Finger(2, 74f, pan)))
+            assertNull(sequence.frame(60, Finger(1, -24f, pan, false), Finger(2, 74f, pan, false)))
+        }
+    }
+}

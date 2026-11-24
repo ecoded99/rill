@@ -56,10 +56,10 @@ internal fun Devices(model: ViewerModel) {
                 Text(if (pairingScreen) "Add a device" else "Devices", style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.SemiBold)
                 if (pairingScreen) {
-                    Text("On your PC, open Share this PC and choose Android viewer.",
+                    Text("On your PC, open Share this PC and choose a viewing or full-control invitation.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Button(onClick = { scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                        .setPrompt("Scan the Android viewer code from Rill").setBeepEnabled(false).setOrientationLocked(false)) },
+                        .setPrompt("Scan a Rill pairing code").setBeepEnabled(false).setOrientationLocked(false)) },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !model.pairing) { Text("Scan QR code") }
                     OutlinedTextField(label, { label = it.take(48) }, label = { Text("Device name") },
                         singleLine = true, modifier = Modifier.fillMaxWidth(), enabled = !model.pairing,
@@ -91,7 +91,7 @@ internal fun Devices(model: ViewerModel) {
                                     Column {
                                         Text(device.label, style = MaterialTheme.typography.titleMedium,
                                             maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                        Text("View desktop", style = MaterialTheme.typography.bodySmall,
+                                        Text(if (device.canControl) "Full control" else "View only", style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }

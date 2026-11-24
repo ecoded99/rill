@@ -2,6 +2,7 @@ package app.rill.viewer
 
 import android.app.Application
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.os.Build
@@ -9,6 +10,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.WindowManager
 import android.view.TextureView
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -45,11 +47,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.IntOffset
@@ -62,6 +66,9 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.webrtc.EglBase
@@ -76,6 +83,35 @@ import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private val viewer by viewModels<ViewerModel>()
+    private var inputResumed = false
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        viewer.remoteInput.hardwareKey(event) || super.dispatchKeyEvent(event)
+
+    override fun onResume() {
+        super.onResume()
+        inputResumed = true
+        viewer.remoteInput.setWindowActive(true)
+        viewer.remoteInput.setWindowFocus(hasWindowFocus())
+        viewer.setStatsForeground(true)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (inputResumed) viewer.remoteInput.setWindowFocus(hasFocus)
+    }
+
+    override fun onPause() {
+        inputResumed = false
+        viewer.remoteInput.setWindowActive(false)
+        viewer.setStatsForeground(false)
+        super.onPause()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        viewer.remoteInput.release()
+        super.onConfigurationChanged(newConfig)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -96,14 +132,18 @@ class MainActivity : ComponentActivity() {
                 outline = Color(0xff627873),
             )) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    if (viewer.host != null) Viewer(viewer) else Devices(viewer)
+                    if (viewer.host != null) Viewer(viewer) else Box(Modifier.fillMaxSize()) {
+                        Devices(viewer)
+                        RemoteTextRecovery(viewer.remoteInput.keyboard,
+                            Modifier.align(Alignment.BottomCenter).safeDrawingPadding())
+                    }
                 }
             }
         }
     }
 }
 
-class ViewerModel(private val app: Application) : AndroidViewModel(app), SessionListener {
+internal class ViewerModel(private val app: Application) : AndroidViewModel(app), SessionListener {
     private val saved = SavedHosts(app)
     var hosts by mutableStateOf(saved.load())
         private set
@@ -117,6 +157,8 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         private set
     var picture by mutableStateOf<Picture?>(null)
         private set
+    var displayCatalog by mutableStateOf<DisplayCatalog?>(null)
+        private set
     var bitmap by mutableStateOf<Bitmap?>(null)
         private set
     var showBitmap by mutableStateOf(false)
@@ -128,16 +170,23 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         private set
     var path by mutableStateOf<Route?>(null)
         private set
-    var roundTrip by mutableIntStateOf(0)
+    internal var stats by mutableStateOf<NerdStats?>(null)
         private set
-    var packetLoss by mutableIntStateOf(0)
-        private set
-    var receivedKbps by mutableStateOf<Int?>(null)
-        private set
+    private var statsRequested = false
+    private var statsForeground = false
     private var engine: RtcEngine? = null
     private var session: Session? = null
+    internal val remoteInput = RemoteInput(
+        scope = viewModelScope,
+        ready = { host?.canControl == true && path != null && warning.isEmpty() && (picture?.inputRevision ?: 0) != 0 },
+        picture = { picture },
+        send = { event, fields -> session?.input(event, fields) == true },
+        sendMove = { fields, dragging -> session?.input("move", fields, orderedMove = dragging) == true },
+        sendText = { session?.sendText(it) },
+    )
     @Volatile private var lastFrame = 0L
     private var displayReady = false
+    private var hasPicture = false
 
     val eglContext get() = engine?.eglContext
 
@@ -171,16 +220,20 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         disconnect()
         val rtc = engine ?: RtcEngine(app).also { engine = it }
         host = remote
-        warning = "Connecting…"
+        warning = "Connecting… Looking for the PC."
         session = Session(app, viewModelScope, rtc, remote, this)
     }
 
     fun disconnect() {
+        requestStats(false)
+        if (remoteInput.touchpad) remoteInput.changeTouchpad(false) else remoteInput.release()
+        remoteInput.changeKeyboard(false)
         session?.close()
         session = null
         host = null
         track = null
         picture = null
+        displayCatalog = null
         bitmap = null
         clearDetail()
         path = null
@@ -188,14 +241,23 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
         showBitmap = false
         lastFrame = 0
         displayReady = false
-        receivedKbps = null
+        hasPicture = false
     }
 
     fun focus(viewport: Viewport, settled: Boolean = false) = session?.focus(viewport, settled)
 
+    fun selectDisplay(id: String) {
+        remoteInput.release()
+        session?.selectDisplay(id)
+    }
+
+    override fun displays(catalog: DisplayCatalog?) { displayCatalog = catalog }
+
     fun videoDisplayed(source: VideoTrack?) {
         if (source !== track || !displayReady || picture?.mode != "video" || path == null) return
         lastFrame = SystemClock.elapsedRealtime()
+        hasPicture = true
+        session?.pictureDisplayed()
         if (warning.isNotEmpty() || showBitmap) {
             if (showBitmap) clearDetail()
             showBitmap = false
@@ -204,32 +266,54 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
     }
 
     override fun route(route: Route?) {
+        remoteInput.release()
         path = route
         lastFrame = 0
         displayReady = false
-        receivedKbps = null
-        warning = if (route == null) "Reconnecting · showing the last image" else "Waiting for a fresh image…"
+        warning = when {
+            route != null -> pictureWarning()
+            hasPicture -> "Reconnecting… Showing the last image."
+            else -> "Reconnecting… Trying to reach the PC again."
+        }
     }
+
+    private fun pictureWarning() = if (hasPicture) "Waiting for a fresh image… Showing the last image."
+        else "Waiting for the first image… Connected to the PC."
+
     override fun track(track: VideoTrack?) { this.track = track }
+    override fun textResult(serial: Int, applied: Boolean) = remoteInput.keyboard.textResult(serial, applied)
     override fun picture(picture: Picture) {
         val previous = this.picture
-        if (previous != null && (picture.sourceWidth != previous.sourceWidth || picture.sourceHeight != previous.sourceHeight)) {
+        val inputChanged = previous != null &&
+            (previous.display != picture.display || previous.inputRevision != picture.inputRevision)
+        val sourceChanged = previous?.display != null && picture.display != null &&
+            (previous.display != picture.display || previous.inputRevision != picture.inputRevision)
+        if (sourceChanged) {
+            hasPicture = false
+            bitmap = null
+            showBitmap = false
+        }
+        if (sourceChanged || previous != null && (picture.sourceWidth != previous.sourceWidth || picture.sourceHeight != previous.sourceHeight)) {
             clearDetail()
         }
-        if (picture.generation != this.picture?.generation || picture.mode != this.picture?.mode) {
+        val waiting = if (picture.generation != previous?.generation || picture.mode != previous?.mode) {
             lastFrame = 0
-            if (warning.isEmpty()) warning = "Waiting for a fresh image…"
-        } else if (picture.mode == "video" && frameAge() > 3200 && warning.isEmpty()) {
-            warning = "Waiting for a fresh image…"
+            !picture.holdVideo && warning.isEmpty()
+        } else {
+            picture.mode == "video" && frameAge() > 3200 && warning.isEmpty()
         }
+        if (inputChanged || waiting) remoteInput.release()
+        if (waiting || sourceChanged && warning.isNotEmpty()) warning = pictureWarning()
         this.picture = picture
         displayReady = true
     }
     override fun patch(bitmap: Bitmap) {
         this.bitmap = bitmap
         showBitmap = true
+        hasPicture = true
         warning = ""
         lastFrame = SystemClock.elapsedRealtime()
+        session?.pictureDisplayed()
     }
     override fun detail(tile: DetailTile) {
         val width = picture?.sourceWidth ?: return
@@ -239,15 +323,35 @@ class ViewerModel(private val app: Application) : AndroidViewModel(app), Session
     override fun clearDetail() { detailTiles.clear(); readingStrip = null }
     override fun removeDetail(key: Int) { detailTiles.remove(key) }
     override fun warning(message: String) {
+        remoteInput.release()
         displayReady = false
         lastFrame = 0
-        warning = message
+        warning = when {
+            path == null -> {
+                val stale = if (hasPicture) " Showing the last image." else ""
+                "$message$stale Check that Rill is sharing on the PC and both devices are online."
+            }
+            hasPicture -> "$message Showing the last image."
+            else -> "$message Check that the PC has an active display."
+        }
     }
-    override fun diagnostic(rtt: Int, loss: Int, receivedKbps: Int?) {
-        roundTrip = rtt
-        packetLoss = loss
-        this.receivedKbps = receivedKbps
+    internal fun requestStats(visible: Boolean) {
+        statsRequested = visible
+        updateStatsVisibility()
     }
+
+    internal fun setStatsForeground(foreground: Boolean) {
+        statsForeground = foreground
+        updateStatsVisibility()
+    }
+
+    private fun updateStatsVisibility() {
+        val visible = statsRequested && statsForeground
+        session?.setStatsVisible(visible)
+        if (!visible) stats = null
+    }
+
+    override fun stats(info: NerdStats) { stats = info }
     override fun frameAge() = if (picture?.mode == "video" && lastFrame > 0)
         (SystemClock.elapsedRealtime() - lastFrame).coerceAtMost(10_000).toInt() else 0
 
@@ -264,6 +368,25 @@ private val centerSaver = listSaver<Offset, Float>(
 @Composable
 private fun Viewer(model: ViewerModel) {
     var toolsOpen by rememberSaveable { mutableStateOf(true) }
+    var statsOpen by remember { mutableStateOf(false) }
+    val input = model.remoteInput
+    val showStats = statsOpen && !input.keyboardOpen && input.keyboard.unconfirmed.isEmpty()
+    DisposableEffect(model, showStats) {
+        model.requestStats(showStats)
+        onDispose { model.requestStats(false) }
+    }
+    val ime = WindowInsets.ime
+    val imeDensity = LocalDensity.current
+    LaunchedEffect(input.keyboardOpen, ime, imeDensity) {
+        if (!input.keyboardOpen) return@LaunchedEffect
+        snapshotFlow { ime.getBottom(imeDensity) }.dropWhile { it == 0 }.first { it == 0 }
+        input.changeKeyboard(false)
+    }
+    LaunchedEffect(input.keyboard.pendingText) {
+        val serial = input.keyboard.pendingText ?: return@LaunchedEffect
+        delay(6_000)
+        input.keyboard.textResult(serial, false)
+    }
     val context = LocalContext.current
     DisposableEffect(context) {
         val window = (context as ComponentActivity).window
@@ -283,21 +406,31 @@ private fun Viewer(model: ViewerModel) {
             }
         }
     }
-    BackHandler { if (toolsOpen) toolsOpen = false else model.disconnect() }
+    BackHandler {
+        if (input.keyboardOpen) input.changeKeyboard(false)
+        else if (statsOpen) statsOpen = false
+        else if (model.remoteInput.touchpad && !toolsOpen) toolsOpen = true
+        else if (toolsOpen) toolsOpen = false else model.disconnect()
+    }
     var requestedZoom by rememberSaveable { mutableFloatStateOf(1f) }
     var fillMode by rememberSaveable { mutableStateOf(false) }
     var center by rememberSaveable(stateSaver = centerSaver) { mutableStateOf(Offset(.5f, .5f)) }
     val picture = model.picture
-    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds().background(Color(0xff272b2d)),
+    val display = picture?.display
+    var cameraDisplay by rememberSaveable { mutableStateOf(display) }
+    BoxWithConstraints(Modifier.fillMaxSize().imePadding().clipToBounds().background(Color(0xff272b2d))
+        .semantics { testTagsAsResourceId = true },
         contentAlignment = Alignment.Center) {
         val aspect = picture?.let { it.sourceWidth.coerceAtLeast(1).toFloat() / it.sourceHeight.coerceAtLeast(1) } ?: (16f / 9)
         val density = LocalDensity.current
         val topBar = constraints.maxWidth > constraints.maxHeight
         val cutout = WindowInsets.displayCutout.asPaddingValues()
-        val dockHeight = if (!toolsOpen) 0.dp else with(density) { maxOf(48.dp, 28.sp.toDp() + 12.dp) } +
+        val dockHeight = if (!toolsOpen && !input.keyboardOpen) 0.dp else with(density) { maxOf(48.dp, 28.sp.toDp() + 12.dp) } +
             (if (topBar) cutout.calculateTopPadding() else cutout.calculateBottomPadding())
+        val navigationHeight = if (input.keyboardOpen) 40.dp else 0.dp
+        val controlsHeight = dockHeight + navigationHeight
         val canvas = IntSize(constraints.maxWidth,
-            (constraints.maxHeight - with(density) { dockHeight.roundToPx() }).coerceAtLeast(1))
+            (constraints.maxHeight - with(density) { controlsHeight.roundToPx() }).coerceAtLeast(1))
         val camera = remember(canvas, aspect) { ViewerCamera(canvas, aspect) }
         val zoom by remember(camera) { derivedStateOf { camera.scale(requestedZoom, fillMode) } }
         val viewport = remember(camera) { derivedStateOf { camera.viewport(center, zoom, fillMode) } }
@@ -315,11 +448,17 @@ private fun Viewer(model: ViewerModel) {
                 requestedZoom = next
             }
         }
-        LaunchedEffect(model, viewport) {
+        LaunchedEffect(display) {
+            if (display != null && display != cameraDisplay) {
+                reset(false)
+                cameraDisplay = display
+            }
+        }
+        LaunchedEffect(model, viewport, picture?.display, picture?.inputRevision) {
             snapshotFlow { viewport.value }.collect { model.focus(it) }
         }
-        Box(Modifier.fillMaxSize().padding(top = if (topBar) dockHeight else 0.dp,
-            bottom = if (topBar) 0.dp else dockHeight).clipToBounds().semantics {
+        Box(Modifier.fillMaxSize().padding(top = if (topBar) controlsHeight else 0.dp,
+            bottom = if (topBar) 0.dp else controlsHeight).clipToBounds().testTag("viewer-" + model.host?.id).semantics {
                 contentDescription = "Desktop viewer"
                 onClick(label = if (toolsOpen) "Hide viewer controls" else "Show viewer controls") {
                     toolsOpen = !toolsOpen
@@ -394,22 +533,25 @@ private fun Viewer(model: ViewerModel) {
                         }
                     }
                     Canvas(Modifier.fillMaxSize()) {
-                        if (picture.pointerX != null && picture.pointerY != null) {
-                            val point = androidx.compose.ui.geometry.Offset(size.width * picture.pointerX, size.height * picture.pointerY)
+                        val pointer = model.remoteInput.pointer ?: if (picture.pointerX != null && picture.pointerY != null)
+                            Offset(picture.pointerX, picture.pointerY) else null
+                        if (pointer != null) {
+                            val point = Offset(size.width * pointer.x, size.height * pointer.y)
                             drawCircle(Color(0xff102522), 3.dp.toPx() / zoom, point)
                             drawCircle(Color.White, 2.dp.toPx() / zoom, point)
                         }
                     }
                 }
             }
-            Box(Modifier.matchParentSize()
-                .pointerInput(camera) {
+            if (model.remoteInput.touchpad) Box(Modifier.matchParentSize().remoteTouchpad(model.remoteInput, camera))
+            else Box(Modifier.matchParentSize()
+                .pointerInput(camera, picture?.display, picture?.inputRevision) {
                     detectTapGestures(onTap = { toolsOpen = !toolsOpen }, onDoubleTap = { point ->
                         if (zoom > 1f) reset(false) else transform(point, Offset.Zero, 2f)
                         model.focus(viewport.value, settled = true)
                     })
                 }
-                .pointerInput(camera) {
+                .pointerInput(camera, picture?.display, picture?.inputRevision) {
                     detectViewerTransform(::transform) { model.focus(viewport.value, settled = true) }
                 })
             PanIndicators(viewport, Modifier.matchParentSize())
@@ -421,14 +563,28 @@ private fun Viewer(model: ViewerModel) {
                     .semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall)
             }
         }
-        if (toolsOpen) ViewerControls(model, topBar, { toolsOpen = false },
+        if (input.keyboardOpen && model.host?.canControl == true) {
+            RemoteIme(input, Modifier.align(Alignment.Center).size(1.dp))
+            RemoteNavigation(input, Modifier.align(if (topBar) Alignment.TopCenter else Alignment.BottomCenter)
+                .padding(top = if (topBar) dockHeight else 0.dp, bottom = if (topBar) 0.dp else dockHeight)
+                .fillMaxWidth().height(navigationHeight))
+        }
+        RemoteTextRecovery(input.keyboard,
+            Modifier.align(Alignment.TopCenter).padding(top = if (topBar) controlsHeight else 0.dp))
+        if (showStats) NerdStatsPanel(model.stats, { statsOpen = false }, Modifier.align(Alignment.TopEnd)
+            .padding(top = if (topBar) controlsHeight else 0.dp)
+            .safeDrawingPadding().padding(8.dp)
+            .heightIn(max = ((maxHeight - controlsHeight) * .72f).coerceAtLeast(0.dp)))
+        if (toolsOpen || input.keyboardOpen) ViewerControls(model, topBar, { toolsOpen = false; input.changeKeyboard(false) },
             Modifier.align(if (topBar) Alignment.TopCenter else Alignment.BottomCenter).fillMaxWidth().height(dockHeight),
             zoom, fillMode, camera.canEnlarge(zoom),
             zoomBy = {
                 transform(Offset(camera.window.width / 2f, camera.window.height / 2f), Offset.Zero, it)
                 if (!camera.canEnlarge(zoom)) model.focus(viewport.value, settled = true)
             },
-            fit = { reset(false) }, fill = { reset(true) })
+            fit = { reset(false) }, fill = { reset(true) },
+            keyboard = { input.changeKeyboard(!input.keyboardOpen) },
+            statsOpen = statsOpen, toggleStats = { statsOpen = !statsOpen })
     }
 }
 
@@ -470,7 +626,10 @@ private suspend fun PointerInputScope.detectViewerTransform(
                     }
                 }
             }
-            if (dragging) event.changes.forEach { if (it.positionChanged()) it.consume() }
+            val multiple = event.changes.count { it.pressed } > 1
+            event.changes.forEach {
+                if ((dragging && it.positionChanged()) || (multiple && it.pressed && !it.previousPressed)) it.consume()
+            }
         } while (event.changes.any { it.pressed })
         if (dragging) settled()
     }

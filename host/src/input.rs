@@ -1,8 +1,16 @@
 use crate::screen::Geometry;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use tokio::sync::oneshot;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+const MAX_TEXT_UNITS: usize = 256;
+
+fn valid_text(text: &str) -> bool {
+    text.len() <= MAX_TEXT_UNITS * 4 && text.encode_utf16().count() <= MAX_TEXT_UNITS
+        && text.chars().any(|ch| !ch.is_control())
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Input {
     Move {
@@ -24,6 +32,7 @@ pub enum Input {
         key: u16,
         down: bool,
     },
+    Text { text: String },
     Release,
 }
 
@@ -46,7 +55,7 @@ impl HeldInput {
     }
 
     pub fn apply(&mut self, action: Input, display: Geometry, synthetic: bool) {
-        if synthetic {
+        if synthetic || matches!(&action, Input::Text { .. }) {
             return;
         }
         #[cfg(windows)]
@@ -57,7 +66,10 @@ impl HeldInput {
         match action {
             Input::Move { x, y } => native::position(display, x, y),
             Input::Button { x, y, button, down } if button < 3 => {
-                if native::position_valid(display, x, y) && native::button(button, down) {
+                let positioned = native::position_valid(display, x, y);
+                if (positioned || !down && self.buttons.contains(&button))
+                    && native::button(button, down)
+                {
                     if down {
                         self.buttons.insert(button);
                     } else {
@@ -82,6 +94,23 @@ impl HeldInput {
             Input::Release => self.release(),
             _ => {}
         }
+    }
+
+    pub fn apply_text(&mut self, text: String, display: Geometry, synthetic: bool) -> oneshot::Receiver<bool> {
+        let (reply, receipt) = oneshot::channel();
+        if !valid_text(&text) {
+            let _ = reply.send(false);
+            return receipt;
+        }
+        #[cfg(windows)]
+        if let Some(service) = &self.service {
+            service.text(text, display, reply);
+            return receipt;
+        }
+        #[cfg(not(windows))]
+        let _ = display;
+        let _ = reply.send(synthetic || native::text(&text));
+        receipt
     }
 
     pub fn release(&mut self) {
@@ -109,12 +138,16 @@ impl Drop for HeldInput {
 mod native {
     use super::Geometry;
     use std::mem::size_of;
-    use windows::Win32::UI::{
-        HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
-        Input::KeyboardAndMouse::*,
-        WindowsAndMessaging::{
-            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN,
+    use windows::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN,
+            },
         },
     };
 
@@ -123,27 +156,30 @@ mod native {
     }
 
     pub fn position_valid(display: Geometry, x: f32, y: f32) -> bool {
-        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+        let Some((x, y)) = display.point(x, y) else {
             return false;
-        }
-        let (left, top, width, height) = unsafe {
+        };
+        let (left, top, width, height, on_monitor) = unsafe {
             let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let bounds = (
                 GetSystemMetrics(SM_XVIRTUALSCREEN),
                 GetSystemMetrics(SM_YVIRTUALSCREEN),
                 GetSystemMetrics(SM_CXVIRTUALSCREEN),
                 GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL)
+                    .0
+                    .is_null(),
             );
             if !previous.0.is_null() {
                 SetThreadDpiAwarenessContext(previous);
             }
             bounds
         };
-        if width <= 1 || height <= 1 {
+        if !on_monitor || width <= 1 || height <= 1 {
             return false;
         }
-        let display_x = display.left - left + (x * (display.width - 1) as f32).round() as i32;
-        let display_y = display.top - top + (y * (display.height - 1) as f32).round() as i32;
+        let display_x = x - left;
+        let display_y = y - top;
         let absolute_x =
             (i64::from(display_x) * 65_535 / i64::from(width - 1)).clamp(0, 65_535) as i32;
         let absolute_y =
@@ -218,9 +254,36 @@ mod native {
         })
     }
 
+    pub fn text(text: &str) -> bool {
+        let units = text.chars().filter(|ch| !ch.is_control()).flat_map(|ch| {
+                let mut units = [0; 2];
+                let count = ch.encode_utf16(&mut units).len();
+                units.into_iter().take(count)
+            });
+        let inputs: Vec<_> = units.flat_map(|unit| {
+            [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT {
+                    wScan: unit, dwFlags: flags, ..Default::default()
+                } },
+            })
+        }).collect();
+        !inputs.is_empty() && unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize == inputs.len() }
+    }
+
     fn send(input: INPUT) -> bool {
         unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn text_limit_counts_windows_utf16_units() {
+    assert!(valid_text(&"x".repeat(256)));
+    assert!(valid_text(&"🙂".repeat(128)));
+    assert!(!valid_text(&"🙂".repeat(129)));
+    assert!(!valid_text(""));
+    assert!(!valid_text("\n\t"));
 }
 
 #[cfg(not(windows))]
@@ -234,6 +297,7 @@ mod native {
         false
     }
     pub fn scroll(_: i32) {}
+    pub fn text(_: &str) -> bool { false }
     pub fn key(_: u16, _: bool) -> bool {
         false
     }

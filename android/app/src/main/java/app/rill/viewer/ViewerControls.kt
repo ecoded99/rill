@@ -5,9 +5,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -31,14 +34,28 @@ private val SelectedText = Color(0xffa2f3d9)
 @Composable
 internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, modifier: Modifier,
                            zoom: Float, atFill: Boolean, canEnlarge: Boolean,
-                           zoomBy: (Float) -> Unit, fit: () -> Unit, fill: () -> Unit) {
+                           zoomBy: (Float) -> Unit, fit: () -> Unit, fill: () -> Unit, keyboard: () -> Unit,
+                           statsOpen: Boolean, toggleStats: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
+    var monitorMenu by remember { mutableStateOf(false) }
+    var touchHelp by rememberSaveable { mutableStateOf(false) }
     BoxWithConstraints(modifier.background(ToolSurface).windowInsetsPadding(WindowInsets.displayCutout.only(
         WindowInsetsSides.Horizontal + if (top) WindowInsetsSides.Top else WindowInsetsSides.Bottom))) {
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val wide = maxWidth >= (500 * fontScale).dp
-        val inlineModes = maxWidth >= (230 + 85 * fontScale).dp
-        val inlineZoom = maxWidth >= 192.dp
+        val canControl = model.host?.canControl == true
+        val keyboardAvailable = canControl && model.picture?.textInput == true
+        val keyboardWidth = if (keyboardAvailable) 48 else 0
+        val catalog = model.displayCatalog?.takeIf { it.choices.isNotEmpty() }
+        val currentMonitor = catalog?.choices?.find { it.id == catalog.selected }
+        val inlineMonitor = canControl && catalog?.canSelect == true && catalog.choices.size > 1 &&
+            maxWidth >= (144 + keyboardWidth).dp
+        val buttonWidth = 96 + keyboardWidth + if (inlineMonitor) 48 else 0
+        val modeWidth = 116 * fontScale
+        val inlineModes = maxWidth >= (buttonWidth + modeWidth + 16).dp
+        val inlineFit = maxWidth >= (buttonWidth + 56 * fontScale + 16).dp
+        val viewWidth = if (inlineModes) modeWidth else if (inlineFit) 56 * fontScale else 0f
+        val inlineZoom = maxWidth >= (buttonWidth + 96 + viewWidth + 16).dp
         Row(Modifier.fillMaxSize(),
             horizontalArrangement = if (wide) Arrangement.Start else Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically) {
@@ -46,31 +63,50 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
             if (wide) Text(model.host?.label.orEmpty(), Modifier.weight(1f).padding(horizontal = 12.dp),
                 color = ToolText, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (inlineZoom) ToolButton(R.drawable.rill_minus, "Zoom out", { zoomBy(1f / 1.25f) }, zoom > 1f)
-            if (wide) Text("${(zoom * 100).roundToInt()}%", color = ToolText, style = MaterialTheme.typography.labelMedium)
+            if (wide && inlineZoom) Text("${(zoom * 100).roundToInt()}%", color = ToolText,
+                style = MaterialTheme.typography.labelMedium)
             if (inlineZoom) ToolButton(R.drawable.rill_plus, "Zoom in", { zoomBy(1.25f) }, canEnlarge)
-            if (inlineModes) {
-                ModeButton("Fit", !atFill && zoom == 1f, fit)
-                ModeButton("Fill", atFill, fill)
+            if (inlineFit) ModeButton("Fit", !atFill && zoom == 1f, fit)
+            if (inlineModes) ModeButton("Fill", atFill, fill)
+            if (keyboardAvailable) {
+                val active = model.remoteInput.keyboardOpen
+                ToolButton(R.drawable.rill_keyboard, if (active) "Hide remote keyboard" else "Show remote keyboard",
+                    keyboard, active = active)
+            }
+            if (inlineMonitor) {
+                Box {
+                    val description = currentMonitor?.let { "Switch monitor, current ${it.label}" } ?: "Switch monitor"
+                    ToolButton(R.drawable.rill_monitor, description, { monitorMenu = true })
+                    DropdownMenu(expanded = monitorMenu, onDismissRequest = { monitorMenu = false },
+                        modifier = Modifier.widthIn(min = 200.dp, max = 300.dp)) {
+                        DisplayPicker(catalog) { id ->
+                            monitorMenu = false
+                            model.selectDisplay(id)
+                        }
+                    }
+                }
             }
             Box {
                 ToolButton(R.drawable.rill_more, "Session options", { menu = true })
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false },
                     modifier = Modifier.widthIn(min = 200.dp, max = 300.dp)) {
+                    TrackRemotePopupFocus(model.remoteInput)
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                         Text(model.host?.label.orEmpty(), style = MaterialTheme.typography.titleSmall,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text("View only · ${(zoom * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
+                        val permission = if (canControl) "Full control" else "View only"
+                        val mode = if (model.remoteInput.touchpad) " · Touchpad" else ""
+                        Text("$permission$mode · ${(zoom * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
                         model.path?.let { route ->
-                            val stats = listOfNotNull(route.name, model.roundTrip.takeIf { it > 0 }?.let { "$it ms" },
-                                model.receivedKbps?.let { "$it kbps in" },
-                                model.packetLoss.takeIf { it >= 3 }?.let { "$it% loss" })
-                            Text(stats.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+                            Text(route.name, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                     HorizontalDivider()
-                    if (!inlineModes) {
+                    if (!inlineFit) {
                         DropdownMenuItem(text = { Text("Fit") }, modifier = Modifier.semantics { selected = !atFill && zoom == 1f },
                             onClick = { menu = false; fit() })
+                    }
+                    if (!inlineModes) {
                         DropdownMenuItem(text = { Text("Fill") }, modifier = Modifier.semantics { selected = atFill },
                             onClick = { menu = false; fill() })
                     }
@@ -80,12 +116,58 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
                         DropdownMenuItem(text = { Text("Zoom in") }, enabled = canEnlarge,
                             onClick = { menu = false; zoomBy(1.25f) })
                     }
-                    if (!inlineModes) HorizontalDivider()
+                    if (!inlineModes || !inlineZoom) HorizontalDivider()
+                    if (canControl) {
+                        val input = model.remoteInput
+                        DropdownMenuItem(text = { Text(if (input.touchpad) "Switch to viewing" else "Use as touchpad") },
+                            onClick = { menu = false; input.changeTouchpad(!input.touchpad) })
+                        if (input.touchpad) {
+                            DropdownMenuItem(text = { Text(if (input.dragging) "Drop" else "Hold left button") },
+                                onClick = { menu = false; input.toggleDrag() })
+                            DropdownMenuItem(text = { Text("Right click") },
+                                onClick = { menu = false; input.click(2) })
+                        }
+                        HorizontalDivider()
+                    }
+                    DropdownMenuItem(text = { Text("Touch help") }, onClick = { menu = false; touchHelp = true })
+                    if (!inlineMonitor && catalog != null) {
+                        HorizontalDivider()
+                        DisplayPicker(catalog) { id ->
+                            menu = false
+                            model.selectDisplay(id)
+                        }
+                    }
+                    HorizontalDivider()
+                    DropdownMenuItem(text = { Text(if (statsOpen) "Hide nerd stats" else "Show nerd stats") },
+                        onClick = { menu = false; toggleStats() })
                     DropdownMenuItem(text = { Text("Disconnect") }, onClick = { menu = false; model.disconnect() })
                 }
             }
         }
     }
+    if (touchHelp) TouchHelp(model.host?.canControl == true) { touchHelp = false }
+}
+
+@Composable
+private fun TouchHelp(canControl: Boolean, dismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("Touch help") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Viewing gestures", style = MaterialTheme.typography.titleSmall)
+                Text("Tap to show or hide controls. Pinch or double-tap to zoom, then drag to pan. Double-tap again to return to Fit.")
+                Text("Fit shows the whole desktop. Fill uses the available space. Drag to reveal the edges.")
+                if (canControl) {
+                    Text("Touchpad gestures", style = MaterialTheme.typography.titleSmall)
+                    Text("In Session options, choose Use as touchpad. Swipe to move the pointer, tap to click, or tap with two fingers to right-click.")
+                    Text("Slide two fingers up or down to scroll. Hold one finger, then move it to drag.")
+                    Text("If the controls are hidden, press Android Back to show them. Choose Switch to viewing to zoom.")
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = dismiss) { Text("Done") } },
+    )
 }
 
 @Composable
@@ -121,16 +203,22 @@ internal fun PanIndicators(viewport: State<Viewport>, modifier: Modifier) {
 }
 
 @Composable
-private fun ToolButton(icon: Int, description: String, action: () -> Unit, enabled: Boolean = true) {
-    IconButton(onClick = action, enabled = enabled, modifier = Modifier.size(48.dp)) {
+private fun ToolButton(icon: Int, description: String, action: () -> Unit, enabled: Boolean = true,
+                       active: Boolean? = null) {
+    IconButton(onClick = action, enabled = enabled,
+        modifier = Modifier.size(48.dp).semantics { if (active != null) selected = active },
+        colors = IconButtonDefaults.iconButtonColors(
+            containerColor = if (active == true) SelectedTool else Color.Transparent,
+        )) {
         Icon(painterResource(icon), description, Modifier.size(22.dp),
-            tint = ToolText.copy(alpha = if (enabled) 1f else .38f))
+            tint = if (active == true) SelectedText else ToolText.copy(alpha = if (enabled) 1f else .38f))
     }
 }
 
 @Composable
 private fun ModeButton(label: String, active: Boolean, action: () -> Unit) {
-    TextButton(onClick = action, modifier = Modifier.heightIn(min = 48.dp).semantics { selected = active },
+    TextButton(onClick = action, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+        .semantics { selected = active },
         contentPadding = PaddingValues(horizontal = 2.dp)) {
         Text(label, color = if (active) SelectedText else ToolText,
             modifier = Modifier.background(if (active) SelectedTool else Color.Transparent, RoundedCornerShape(8.dp))

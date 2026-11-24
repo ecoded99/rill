@@ -50,9 +50,11 @@ data class Route(val kind: String, val base: String) {
     }
 }
 
-data class Remote(val id: String, val key: String, val label: String, val routes: List<Route>) {
+data class Remote(val id: String, val key: String, val label: String, val routes: List<Route>, val role: String = "view") {
+    val canControl get() = role == "control"
+
     fun asJson(): JSONObject =
-        JSONObject().put("host", id).put("host_key", key).put("label", label)
+        JSONObject().put("host", id).put("host_key", key).put("label", label).put("role", role)
             .put("routes", JSONArray(routes.map { JSONObject().put("kind", it.kind).put("base", it.base) }))
 
     companion object {
@@ -66,7 +68,9 @@ data class Remote(val id: String, val key: String, val label: String, val routes
                 val entry = entries.getJSONObject(it)
                 Route(entry.getString("kind"), entry.getString("base")).apply { url(id) }
             }
-            return Remote(id, key, value.getString("label"), routes)
+            val role = value.optString("role", "view")
+            check(role == "view" || role == "control") { "Unknown device permission." }
+            return Remote(id, key, value.getString("label"), routes, role)
         }
     }
 }
@@ -90,7 +94,7 @@ private fun unb64(text: String): ByteArray = Base64.decode(text, FLAGS)
 private fun hash(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
 private fun nonce(): String = ByteArray(24).also { SecureRandom().nextBytes(it) }.let(::b64)
 
-private data class Identity(val privateKey: PrivateKey, val publicKey: String)
+private data class Identity(val privateKey: PrivateKey, val publicKey: String, val restored: Boolean)
 
 object Api {
     private fun keystore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -103,7 +107,7 @@ object Api {
         val alias = alias(host)
         val storage = keystore()
         val entry = storage.getEntry(alias, null) as? KeyStore.PrivateKeyEntry
-        if (entry != null) return Identity(entry.privateKey, publicBytes(entry.certificate.publicKey as ECPublicKey))
+        if (entry != null) return Identity(entry.privateKey, publicBytes(entry.certificate.publicKey as ECPublicKey), true)
         check(create) { "This device key is missing. Pair again." }
         val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
         generator.initialize(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
@@ -111,7 +115,7 @@ object Api {
             .setDigests(KeyProperties.DIGEST_SHA256)
             .build())
         val pair = generator.generateKeyPair()
-        return Identity(pair.private, publicBytes(pair.public as ECPublicKey))
+        return Identity(pair.private, publicBytes(pair.public as ECPublicKey), false)
     }
 
     private fun publicBytes(key: ECPublicKey): String =
@@ -129,15 +133,25 @@ object Api {
         val code = value.trim()
         check(code.startsWith("rill1.") && code.length <= 3000) { "Paste or scan a Rill pairing code." }
         val invite = JSONObject(String(unb64(code.drop(6)), Charsets.UTF_8))
-        check(invite.getInt("v") == 1 && invite.getString("role") == "view") { "Use the Android viewer invitation." }
+        check(invite.getInt("v") == 1 && invite.has("role")) { "Use a Rill pairing code." }
         val remote = Remote.parse(invite)
-        val key = identity(remote, true)
-        val (route, challenge) = firstChallenge(remote, key)
         val secret = unb64(invite.getString("code"))
         check(secret.size == 24)
+        val key = identity(remote, true)
+        val (route, nonce) = firstChallenge(remote, key)
+        if (key.restored) {
+            val existing = runCatching { request(remote, route, "device", nonce, key, JSONObject()) }.getOrNull()
+            if (existing != null) {
+                check(existing.getString("role") == remote.role) {
+                    "This PC is already paired with a different permission."
+                }
+                return@withContext remote
+            }
+        }
         val data = JSONObject().put("label", label).put("invite_id", b64(hash(secret)))
-        val grant = request(remote, route, "pair", challenge, key, data, secret)
-        check(grant.getString("role") == "view") { "The host did not issue a viewing grant." }
+        val pairNonce = if (key.restored) challenge(remote, route, key) else nonce
+        val grant = request(remote, route, "pair", pairNonce, key, data, secret)
+        check(grant.getString("role") == remote.role) { "The host granted a different permission." }
         remote
     }
 

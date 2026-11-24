@@ -13,7 +13,7 @@
         <button id="connect-tab" class="nav active" aria-current="page" type="button">Connect</button>
         <button id="host-tab" class="nav" type="button">Share this PC</button>
       </nav>
-      <span id="host-indicator" class="indicator"><span class="dot"></span>Sharing off</span>
+      <span id="host-indicator" class="indicator" role="status"><span class="dot"></span>Sharing off</span>
     </header>
     <main class="workspace">
       <section id="connect-panel" class="workspace-page">
@@ -21,12 +21,38 @@
           <div class="sidebar-head"><h1>Devices</h1><button id="open-pair" class="button compact" type="button">Add</button></div>
           <div id="devices" class="device-list"></div>
           <p id="devices-empty" class="muted">Your paired PCs appear here.</p>
+          <p id="devices-storage" class="muted small" role="status" hidden></p>
         </aside>
         <section id="viewer" class="viewer" aria-label="Remote desktop">
           <header class="session-bar" id="session-bar" hidden>
-            <div><strong id="remote-name"></strong><div id="remote-status" class="muted small" role="status">Connecting…</div></div>
-            <button id="disconnect" class="button" type="button">Disconnect</button>
+            <div class="session-identity">
+              <strong id="remote-name"></strong>
+              <div class="session-meta muted small">
+                <span role="status"><span id="remote-status"></span><span id="remote-guidance" class="visually-hidden"></span></span>
+                <span id="route"></span>
+              </div>
+            </div>
+            <div id="session-tools" class="session-tools" role="group" aria-label="Session controls" hidden>
+              <div class="session-options">
+                <label id="viewer-display-field" hidden>Monitor <select id="viewer-display" class="button" disabled></select></label>
+                <label><input id="show-remote-pointer" type="checkbox" checked /> Show remote pointer</label>
+              </div>
+              <div class="tools session-zoom" role="group" aria-label="View scale">
+                <button id="zoom-out" type="button" class="button compact" aria-label="Zoom out" title="Zoom out">−</button>
+                <span id="zoom-level" class="muted small" aria-live="polite" aria-atomic="true">100%</span>
+                <button id="zoom-in" type="button" class="button compact" aria-label="Zoom in" title="Zoom in">+</button>
+                <button id="zoom-fit" type="button" class="button compact" title="Fit the whole remote screen in the viewer">Fit</button>
+                <button id="pin" type="button" class="button compact" aria-pressed="false">Pin area</button>
+              </div>
+              <div class="session-actions">
+                <button id="remote-keyboard" class="button compact" type="button" aria-haspopup="dialog" hidden>Keyboard</button>
+                <button id="fullscreen" class="button compact" type="button">Full screen</button>
+                <button id="nerd-stats-toggle" class="button compact" type="button" aria-expanded="false" aria-controls="nerd-stats">Nerd stats</button>
+                <button id="disconnect" class="button compact" type="button" aria-describedby="remote-name">Disconnect</button>
+              </div>
+            </div>
           </header>
+          <p id="fullscreen-error" class="error session-error" role="alert"></p>
           <div id="viewport" class="viewport">
             <div id="empty-view" class="empty-view">
               <div class="monitor-mark" aria-hidden="true"><i></i><i></i><i></i></div>
@@ -39,12 +65,24 @@
               <canvas id="patch-canvas" hidden></canvas>
               <span id="cursor" class="remote-pointer" aria-hidden="true" hidden></span>
             </div>
-            <div id="waiting" class="waiting" role="status" hidden></div>
+            <div id="waiting" class="waiting" aria-hidden="true" hidden></div>
+            <section id="nerd-stats" class="nerd-stats" aria-labelledby="nerd-stats-title" tabindex="0" hidden>
+              <div class="nerd-stats-header">
+                <h2 id="nerd-stats-title">Nerd stats</h2>
+                <button id="nerd-stats-close" class="button compact" type="button" aria-label="Close nerd stats">Close</button>
+              </div>
+              <dl id="nerd-stats-values"></dl>
+            </section>
           </div>
-          <footer id="session-tools" class="session-tools" hidden>
-            <div class="tools"><button id="zoom-out" type="button" class="button compact" aria-label="Zoom out">−</button><button id="zoom-in" type="button" class="button compact" aria-label="Zoom in">+</button><button id="zoom-fit" type="button" class="button compact">Fit</button><button id="pin" type="button" class="button compact" aria-pressed="false">Pin area</button></div>
-            <span id="route" class="muted small" aria-live="polite"></span>
-          </footer>
+          <dialog id="keyboard-dialog" aria-labelledby="keyboard-title">
+            <h2 id="keyboard-title">Remote keyboard</h2>
+            <p>Click the remote screen or select Focus remote screen to send keystrokes to the PC.</p>
+            <p id="keyboard-release">Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Esc</kbd> to return keyboard control to Rill.</p>
+            <form class="dialog-actions" method="dialog">
+              <button class="button" type="submit">Close</button>
+              <button id="focus-remote" class="button primary" type="button">Focus remote screen</button>
+            </form>
+          </dialog>
         </section>
       </section>
       <section id="host-panel" class="host-page" hidden>
@@ -53,7 +91,7 @@
         <div class="host-grid">
           <section class="card">
             <h2>Connection</h2>
-            <label for="host-label">PC name</label><input id="host-label" maxlength="48" autocomplete="off" />
+            <label for="host-label">PC name</label><input id="host-label" maxlength="48" autocomplete="off" value="Windows PC" />
             <label for="ip">Tailscale IP</label><input id="ip" placeholder="100.x.x.x" autocomplete="off" />
             <details id="relay-settings"><summary>Kamatera relay</summary>
               <label for="relay-url">HTTPS address</label><input id="relay-url" type="url" placeholder="https://rill.example.com" />
@@ -65,15 +103,17 @@
           <section class="card">
             <h2>Pair a device</h2>
             <p class="muted">A pairing code can be used once and expires in five minutes.</p>
-            <div class="tools">
-              <button id="invite-windows" class="button" type="button" disabled>Windows controller</button>
+            <div class="tools" role="group" aria-label="Pairing permissions" aria-describedby="copy-status">
+              <button id="invite-windows" class="button" type="button" disabled>Full control</button>
               <button id="invite-android" class="button" type="button" disabled>Android viewer</button>
             </div>
             <div id="invitation" class="invitation" hidden>
-              <canvas id="invite-qr" aria-label="Android pairing code"></canvas>
+              <canvas id="invite-qr" role="img" aria-label="Pairing QR code"></canvas>
               <button id="copy-invite" class="button primary" type="button">Copy pairing code</button>
-              <p id="copy-status" class="muted small" role="status"></p>
+              <label for="invite-code" id="invite-code-label" hidden>Pairing code</label>
+              <textarea id="invite-code" rows="3" readonly spellcheck="false" hidden></textarea>
             </div>
+            <p id="copy-status" class="muted small" role="status"></p>
             <h3>Paired devices</h3>
             <div id="paired" class="paired-list"></div>
           </section>

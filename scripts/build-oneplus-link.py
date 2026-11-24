@@ -41,12 +41,32 @@ replace(
     "SessionDescription::parse(sdp, SdpType::Answer)?",
     "SessionDescription::parse(&shaped_sdp(sdp, false), SdpType::Answer)?",
 )
+replace("host/src/rtc.rs", "if accepted {\n                            signal", '''if accepted {
+                            if rill.synthetic {
+                                tracing::info!(target: "rill_oneplus_lab", "lab activation");
+                            }
+                            signal''')
+replace("host/src/rtc.rs", "let (width, height) = Patches::dimensions(&frame);", '''let (width, height) = Patches::dimensions(&frame);
+                    if rill.synthetic {
+                        tracing::info!(target: "rill_oneplus_lab", generation=epoch, bitrate,
+                            video=u8::from(configured != Profile::Patches), hold=u8::from(hold_video), "lab status");
+                    }''')
+replace("host/src/rtc.rs", "video.capture_frame(&to_video(&frame, max_width, &regions, detail_request, desktop_fit, &mut rgba));", '''let output = to_video(&frame, max_width, &regions, detail_request, desktop_fit, &mut rgba);
+                            let submitted = video.capture_frame(&output);
+                            if rill.synthetic && submitted {
+                                tracing::trace!(target: "rill_oneplus_lab", generation=epoch,
+                                    width=output.buffer.width(), height=output.buffer.height(), "lab video submitted");
+                            }''')
 with (out / "host/src/rtc.rs").open("a", encoding="utf-8") as rtc:
     rtc.write((root / "scripts/oneplus-link-sdp.rs").read_text(encoding="utf-8"))
 
 target = Path(os.environ.get("CARGO_TARGET_DIR", root / "target")).resolve()
+command = ["cargo", "build", "--locked", "--release", "-p", package]
+if crt := os.environ.get("RILL_LAB_MSVC_CRT"):
+    command = ["cargo", "rustc", "--locked", "--release", "-p", package,
+               "--bin", package, "--", "-L", f"native={crt}"]
 subprocess.run(
-    ["cargo", "build", "--locked", "--release", "-p", package],
+    command,
     check=True,
     cwd=out,
     env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
