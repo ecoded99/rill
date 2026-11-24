@@ -67,7 +67,8 @@ use windows_sys::Win32::{
     },
     System::{
         EventLog::{
-            DeregisterEventSource, EVENTLOG_WARNING_TYPE, RegisterEventSourceW, ReportEventW,
+            DeregisterEventSource, EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE,
+            RegisterEventSourceW, ReportEventW,
         },
         Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
@@ -174,7 +175,8 @@ fn client(name: &str, owner: WELL_KNOWN_SID_TYPE) -> Result<File> {
         .read(true)
         .write(true)
         .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
-        .open(name)?;
+        .open(name)
+        .with_context(|| format!("open local pipe {name}"))?;
     unsafe {
         let mut sid: PSID = null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
@@ -192,7 +194,11 @@ fn client(name: &str, owner: WELL_KNOWN_SID_TYPE) -> Result<File> {
         if !descriptor.is_null() {
             LocalFree(descriptor);
         }
-        ensure!(authorized, "local service identity could not be verified");
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result as i32))
+                .context("read local pipe owner");
+        }
+        ensure!(authorized, "local pipe owner did not match the expected service identity");
     }
     Ok(file)
 }
@@ -635,12 +641,16 @@ fn report_broker_problem(session: u32, problem: String, last: &mut Option<(u32, 
     }
     let message = wide(format!("Rill console session {session}: {problem}"));
     *last = Some((session, problem));
+    report_local_event(BROKER, EVENTLOG_WARNING_TYPE, &message);
+}
+
+fn report_local_event(source: &str, level: u16, message: &[u16]) {
     unsafe {
-        let source = RegisterEventSourceW(null(), wide(BROKER).as_ptr());
+        let source = RegisterEventSourceW(null(), wide(source).as_ptr());
         if !source.is_null() {
             ReportEventW(
                 source,
-                EVENTLOG_WARNING_TYPE,
+                level,
                 0,
                 1,
                 null_mut(),
@@ -651,6 +661,13 @@ fn report_broker_problem(session: u32, problem: String, last: &mut Option<(u32, 
             );
             DeregisterEventSource(source);
         }
+    }
+}
+
+fn record_capture_state(last: &mut Option<String>, level: u16, state: String) {
+    if last.as_ref() != Some(&state) {
+        report_local_event(TRANSPORT, level, &wide(format!("Rill capture IPC: {state}")));
+        *last = Some(state);
     }
 }
 
@@ -758,6 +775,21 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_capture_reply_includes_catalog_without_an_image() {
+        let screen = Screen::start(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while screen.displays.borrow().is_empty() {
+            assert!(Instant::now() < deadline, "synthetic catalog did not initialize");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (reply, frame) = display_reply(&screen, false, None);
+        assert!(!reply.displays.is_empty());
+        assert!(reply.requested.is_some());
+        assert!(reply.image.is_none() && frame.is_none());
+        assert_eq!(screen.viewers.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     #[ignore = "requires an isolated Windows LocalSystem process and an active console session"]
@@ -891,33 +923,40 @@ fn serve_frames(pipe: &mut File, screen: &Screen) -> Result<()> {
         screen
             .viewers
             .store(usize::from(next.on), Ordering::Relaxed);
-        let frame = screen
-            .current()
-            .filter(|frame| next.on && frame.captured.elapsed().as_millis() < 500);
-        let reused = frame.as_ref().is_some_and(|f| {
-            f.damage
-                .as_ref()
-                .is_some_and(|d| next.known_image == Some((f.geometry, d.serial)))
-        });
-        write_message(
-            pipe,
-            &DisplayReply {
-                displays: screen.displays.borrow().clone(),
-                requested: Some(screen.selected.load(Ordering::Acquire)),
-                image: frame.as_ref().map(|frame| ImageInfo {
-                    reused,
-                    damage: frame.damage.clone(),
-                    display: frame.geometry,
-                    cursor: frame.cursor,
-                    activity: frame.activity,
-                    focused_window: frame.focused_window,
-                }),
-            },
-        )?;
-        if let Some(frame) = frame.filter(|_| !reused) {
+        let (reply, payload) = display_reply(screen, next.on, next.known_image);
+        write_message(pipe, &reply)?;
+        if let Some(frame) = payload {
             pipe.write_all(frame.pixels.as_raw())?;
         }
     }
+}
+
+fn display_reply(
+    screen: &Screen,
+    active: bool,
+    known_image: Option<(Geometry, u64)>,
+) -> (DisplayReply, Option<Arc<Frame>>) {
+    let frame = screen
+        .current()
+        .filter(|frame| active && frame.captured.elapsed().as_millis() < 500);
+    let reused = frame.as_ref().is_some_and(|f| {
+        f.damage
+            .as_ref()
+            .is_some_and(|d| known_image == Some((f.geometry, d.serial)))
+    });
+    let metadata = DisplayReply {
+        displays: screen.displays.borrow().clone(),
+        requested: Some(screen.selected.load(Ordering::Acquire)),
+        image: frame.as_ref().map(|frame| ImageInfo {
+            reused,
+            damage: frame.damage.clone(),
+            display: frame.geometry,
+            cursor: frame.cursor,
+            activity: frame.activity,
+            focused_window: frame.focused_window,
+        }),
+    };
+    (metadata, frame.filter(|_| !reused))
 }
 
 fn serve_input(screen: Arc<Screen>) {
@@ -980,8 +1019,13 @@ pub(crate) fn receive_frames(
     viewers: Arc<AtomicUsize>,
     selected: Arc<AtomicU64>,
 ) {
+    let mut state = None;
     while !stop.load(Ordering::Acquire) {
-        if let Ok(mut pipe) = client(FRAMES, WinLocalSystemSid) {
+        let connection = client(FRAMES, WinLocalSystemSid);
+        if let Err(error) = &connection {
+            record_capture_state(&mut state, EVENTLOG_WARNING_TYPE, format!("{error:#}"));
+        }
+        if let Ok(mut pipe) = connection {
             let read = || -> Result<()> {
                 let mut previous: Option<Arc<Frame>> = None;
                 while !stop.load(Ordering::Acquire) {
@@ -996,8 +1040,20 @@ pub(crate) fn receive_frames(
                             on: active,
                             display: requested,
                         },
-                    )?;
-                    let data: DisplayReply = read_message(&mut pipe)?;
+                    )
+                    .context("send capture request")?;
+                    let data: DisplayReply =
+                        read_message(&mut pipe).context("read display catalog reply")?;
+                    if !active {
+                        let monitor_count =
+                            data.displays.iter().filter(|display| display.id != "all").count();
+                        let has_all = data.displays.iter().any(|display| display.id == "all");
+                        record_capture_state(
+                            &mut state,
+                            EVENTLOG_INFORMATION_TYPE,
+                            format!("authenticated idle reply: monitors={monitor_count}, all={has_all}"),
+                        );
+                    }
                     if let Some(fallback) = data.requested {
                         let _ = selected.compare_exchange(
                             requested,
@@ -1053,7 +1109,9 @@ pub(crate) fn receive_frames(
                 Ok(())
             };
             let mut read = read;
-            let _ = read();
+            if let Err(error) = read() {
+                record_capture_state(&mut state, EVENTLOG_WARNING_TYPE, format!("{error:#}"));
+            }
         }
         frames.send_replace(None);
         crate::screen::publish_displays(&displays, Vec::new());
