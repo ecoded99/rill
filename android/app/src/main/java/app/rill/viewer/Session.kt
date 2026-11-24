@@ -87,7 +87,7 @@ internal interface SessionListener {
     fun readingStrip(tile: DetailTile?)
     fun clearDetail()
     fun removeDetail(key: Int)
-    fun warning(message: String)
+    fun waiting(reason: ConnectionWait)
     fun stats(info: NerdStats)
     fun frameAge(): Int
 }
@@ -149,6 +149,7 @@ internal class Session(
     private var viewportReceipt = 0
     private var recovery = Recovery.Initial
     private var recoveryDeadline: Long? = null
+    private var reportedWait: ConnectionWait? = null
     private var statsSampler: NerdStatsSampler? = null
     private var statsJob: Job? = null
     private var nextStatsAt = 0L
@@ -175,7 +176,13 @@ internal class Session(
                     }
                     pollStats()
                 }
-                if (active == null && paths.all { it.error.isNotEmpty() }) listener.warning(paths.first().error)
+                if (active == null && paths.all { it.failure != null }) {
+                    val reason = paths.mapNotNull { it.failure }.maxOrNull() ?: ConnectionWait.Route
+                    if (reportedWait != reason) {
+                        reportedWait = reason
+                        listener.waiting(reason)
+                    }
+                }
                 delay(250)
             }
         }
@@ -393,6 +400,7 @@ internal class Session(
         // The host expires an unreachable lease without queuing a control message on the old path.
         active?.takeIf { it.viable() }?.send("control", message("deactivate"))
         active = path
+        reportedWait = null
         recoveryDeadline = null
         if (recovery == Recovery.Playing) recovery = Recovery.Waiting
         displayCatalog = null
@@ -454,13 +462,14 @@ internal class Session(
                     listener.picture(updated)
                 }
             }
-            "waiting" -> if (path == active) {
+            "waiting" -> if (path == active && reportedWait != ConnectionWait.HostDisplay) {
+                reportedWait = ConnectionWait.HostDisplay
                 val hadPicture = current != null
                 current = null
                 recoveryDeadline = null
                 if (hadPicture) refreshStatsMode()
                 clearDetail(keepDisplayed = true)
-                listener.warning("Waiting for the host display…")
+                listener.waiting(ConnectionWait.HostDisplay)
             }
             "displays" -> if (path == active) {
                 displayCatalog = DisplayCatalog.parse(data)
@@ -470,6 +479,7 @@ internal class Session(
                 listener.textResult(data.getInt("serial"), data.getBoolean("applied"))
             }
             "status" -> if (path == active) {
+                reportedWait = null
                 if (recovery == Recovery.Waiting && recoveryDeadline == null) recoveryDeadline = now() + 4000
                 tileCache = data.optBoolean("tile_cache", false)
                 pipeline = data.optBoolean("detail_pipeline", false)
@@ -865,7 +875,8 @@ internal class Session(
     private data class BandwidthProbe(val id: Int, val sent: Long, var first: Long = 0)
 
     private inner class Path(private val host: Remote, val route: Route) {
-        var error = ""
+        var failure: ConnectionWait? = null
+            private set
         var track: VideoTrack? = null
         var samples = 0
         var counted = 0
@@ -1024,7 +1035,7 @@ internal class Session(
         }
 
         private suspend fun open() {
-            error = ""
+            failure = null
             started = now()
             try {
                 val offered = Api.call(host, route, "offer")
@@ -1056,9 +1067,11 @@ internal class Session(
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (problem: Exception) {
-                error = when (problem) {
-                    is java.io.IOException -> "Host unavailable. Retrying…"
-                    else -> problem.message ?: "Looking for the host…"
+                failure = when (problem.message) {
+                    "device is not paired", "device session revoked", "This device key is missing. Pair again." ->
+                        ConnectionWait.PairAgain
+                    "The host identity could not be verified." -> ConnectionWait.IdentityMismatch
+                    else -> ConnectionWait.Route
                 }
                 reset()
             }
