@@ -16,18 +16,33 @@ import org.junit.Test
 class RemoteInputTest {
     private data class Packet(val event: String, val fields: JSONObject, val orderedMove: Boolean = false)
 
-    private class Fixture(scope: CoroutineScope) {
+    private class Fixture(scope: CoroutineScope, confirmedClicks: Boolean = false) {
         var ready = true
         val packets = mutableListOf<Packet>()
-        val input = RemoteInput(scope, { ready }, { null },
+        val input = RemoteInput(scope, { ready }, { Picture("video", 1, 640, 360, clickReceipt = confirmedClicks) },
             { event, fields -> packets.add(Packet(event, fields)) },
-            { fields, ordered -> packets.add(Packet("move", fields, ordered)) }, { null }, clock = { 0L })
+            { fields, ordered -> packets.add(Packet("move", fields, ordered)) }, { null }, clock = { 0L },
+            sendClick = { packets.add(Packet("click", it)); 2 })
 
         init {
             input.changeTouchpad(true)
             input.setWindowActive(true)
             input.setWindowFocus(true)
         }
+    }
+
+    @Test fun tapUsesTargetCoordinatesAndReportsRejectedClick() = runBlocking {
+        val fixture = Fixture(this, confirmedClicks = true)
+        val input = fixture.input
+        input.click(0, Offset(.25f, .75f))
+        assertEquals("click", fixture.packets.single().event)
+        assertEquals(.25, fixture.packets.single().fields.getDouble("x"), .0001)
+        assertEquals(.75, fixture.packets.single().fields.getDouble("y"), .0001)
+        input.clickResult(1, false)
+        assertNull(input.clickMessage)
+        input.clickResult(2, false)
+        assertEquals("Windows couldn’t apply the click.", input.clickMessage)
+        input.release()
     }
 
     @Test fun dragOrdersButtonDownAndMotionAndCarriesCoalescedPositionOnUp() = runBlocking {

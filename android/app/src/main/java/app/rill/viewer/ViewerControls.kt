@@ -126,6 +126,8 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
                         DropdownMenuItem(text = { Text(if (input.touchpad) "Switch to viewing" else "Use as touchpad") },
                             onClick = { menu = false; input.changeTouchpad(!input.touchpad) })
                         if (input.touchpad) {
+                            DropdownMenuItem(text = { Text("Click at pointer") },
+                                onClick = { input.click(0); menu = false })
                             DropdownMenuItem(text = { Text(if (input.dragging) "Drop" else "Hold left button") },
                                 onClick = { menu = false; input.toggleDrag() })
                             DropdownMenuItem(text = { Text("Right click") },
@@ -161,7 +163,7 @@ private fun TouchHelp(canControl: Boolean, dismiss: () -> Unit) {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (canControl) {
                     Text("Touchpad gestures", style = MaterialTheme.typography.titleSmall)
-                    Text("Full-control sessions open in Touchpad mode. Swipe with one finger to move the pointer. Tap to click or tap with two fingers to right-click.")
+                    Text("Tap the item on the picture to click it. Swipe with one finger to move the pointer. Tap with two fingers to right-click at the pointer.")
                     Text("Slide two fingers together up or down to scroll. Pinch to zoom. Hold one finger briefly, then move it to drag.")
                     Text("Press Android Back to show hidden controls. In Session options, choose Switch to viewing to pan with one finger.")
                 }

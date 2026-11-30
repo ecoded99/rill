@@ -25,6 +25,7 @@ internal class RemoteInput(
     private val sendMove: (JSONObject, Boolean) -> Boolean,
     private val sendText: (String) -> Int?,
     private val clock: () -> Long = SystemClock::elapsedRealtime,
+    private val sendClick: (JSONObject) -> Int? = { null },
 ) {
     var touchpad by mutableStateOf(false)
         private set
@@ -41,6 +42,10 @@ internal class RemoteInput(
     private var pendingBlur: Job? = null
     private var gestureEpoch = 0L
     private var dragEpoch: Long? = null
+    private var pendingClick: Int? = null
+    private var clickNotice: Job? = null
+    var clickMessage by mutableStateOf<String?>(null)
+        private set
     private val heldKeys = mutableSetOf<Int>()
     var keyboardOpen by mutableStateOf(false)
         private set
@@ -165,10 +170,48 @@ internal class RemoteInput(
 
     private fun button(button: Int, down: Boolean) = send("button", coordinates().put("button", button).put("down", down))
 
-    fun click(button: Int) {
-        if (!canSend() || dragging) return
+    fun click(button: Int, point: Offset? = null) {
+        if (dragging) {
+            reportClickFailure("Drop the held mouse button before clicking.")
+            return
+        }
+        if (!canSend()) {
+            reportClickFailure("Wait for a live picture before clicking.")
+            return
+        }
+        if (point != null) pointer = point
         discardMove()
-        if (button(button, true) && !button(button, false)) release()
+        if (picture()?.clickReceipt == true) {
+            clickNotice?.cancel()
+            clickMessage = null
+            pendingClick = sendClick(coordinates().put("button", button))
+            if (pendingClick == null) reportClickFailure("Couldn’t send the click to Windows.")
+            else clickNotice = scope.launch {
+                delay(4_000)
+                pendingClick = null
+                reportClickFailure("Windows didn’t confirm the click.")
+            }
+            return
+        }
+        if (!button(button, true)) reportClickFailure("Couldn’t send the click to Windows.")
+        else if (!button(button, false)) {
+            release()
+            reportClickFailure("Couldn’t send the click to Windows.")
+        }
+    }
+
+    fun clickResult(serial: Int, applied: Boolean) {
+        if (pendingClick != serial) return
+        pendingClick = null
+        clickNotice?.cancel()
+        if (!applied) reportClickFailure("Windows couldn’t apply the click.")
+    }
+
+    private fun reportClickFailure(message: String) {
+        pendingClick = null
+        clickNotice?.cancel()
+        clickMessage = message
+        clickNotice = scope.launch { delay(3_000); clickMessage = null }
     }
 
     fun startDrag(epoch: Long? = null): Boolean {
@@ -215,6 +258,9 @@ internal class RemoteInput(
     fun release() {
         releaseControls()
         keyboard.release()
+        pendingClick = null
+        clickNotice?.cancel()
+        clickMessage = null
     }
 
     private fun releaseControls() {
@@ -289,6 +335,7 @@ internal fun Modifier.remoteTouchpad(
     input: RemoteInput,
     camera: ViewerCamera,
     move: State<(Offset) -> Unit>,
+    clickAt: State<(Offset) -> Unit>,
     zoom: State<(TouchpadAction.Zoom) -> Unit>,
     settled: State<() -> Unit>,
 ) = pointerInput(input, camera) {
@@ -310,7 +357,7 @@ internal fun Modifier.remoteTouchpad(
                         move.value(action.delta)
                     }
                     is TouchpadAction.Scroll -> input.scroll(action.delta)
-                    is TouchpadAction.Click -> input.click(action.button)
+                    is TouchpadAction.Click -> if (action.at != null) clickAt.value(action.at) else input.click(action.button)
                     is TouchpadAction.Zoom -> {
                         zoom.value(action)
                         zoomed = true

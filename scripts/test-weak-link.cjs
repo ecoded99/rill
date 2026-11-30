@@ -363,6 +363,30 @@ async function monitorCases(page, topology) {
     return green > red;
   }, point, { timeout: 8000 });
 
+  async function confirmedClick(revision, serial) {
+    return page.evaluate(({ revision, serial, point }) => new Promise((resolve, reject) => {
+      const control = window.rillLabChannels.control;
+      const timeout = setTimeout(() => { control.removeEventListener("message", observe); reject(Error("Click has no receipt")); }, 4000);
+      function observe({ data }) {
+        const packet = JSON.parse(data);
+        if (packet.type !== "click_result" || packet.serial !== serial) return;
+        clearTimeout(timeout);
+        control.removeEventListener("message", observe);
+        resolve(packet.applied);
+      }
+      control.addEventListener("message", observe);
+      control.send(JSON.stringify({ type: "input", event: "click", revision, serial, button: 0, ...point }));
+    }), { revision, serial, point });
+  }
+  assert.equal(await confirmedClick(second.revision, 92), false);
+  assert.equal(await confirmedClick(all.revision, 93), true);
+  await page.waitForFunction(({ x, y }) => {
+    const canvas = document.getElementById("patch-canvas");
+    const [red, green] = canvas.getContext("2d").getImageData(
+      Math.floor(x * canvas.width), Math.floor(y * canvas.height), 1, 1).data;
+    return red > green;
+  }, point, { timeout: 8000 });
+
   await picker.selectOption("1");
   await monitorPicture(page, "1");
   unlinkSync(topology);
