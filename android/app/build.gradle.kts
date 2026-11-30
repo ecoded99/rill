@@ -12,8 +12,8 @@ android {
         applicationId = "app.rill.viewer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.2.1"
+        versionCode = 4
+        versionName = "0.2.2"
     }
 
     val releaseKeystore = providers.environmentVariable("RILL_ANDROID_KEYSTORE")

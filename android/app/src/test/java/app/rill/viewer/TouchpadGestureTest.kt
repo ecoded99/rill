@@ -34,7 +34,7 @@ class TouchpadGestureTest {
         assertNull(sequence.frame(20, Finger(1, 5f)))
         assertNull(sequence.frame(40, Finger(1, -5f)))
         assertNull(sequence.frame(60, Finger(1, 5f)))
-        assertEquals(TouchpadAction.Click(0), sequence.frame(80, Finger(1, 0f, pressed = false)))
+        assertEquals(TouchpadAction.Click(0, Offset(3f, 0f)), sequence.frame(80, Finger(1, 3f, pressed = false)))
     }
 
     @Test fun intentionalMoveIncludesSlopAndFinalPosition() {

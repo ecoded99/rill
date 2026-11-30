@@ -929,6 +929,7 @@ struct ImageInfo {
 enum InputDelivery {
     Release,
     Apply { event: Input, display: Geometry },
+    Click { x: f32, y: f32, button: u8, display: Geometry },
     Text { text: String, display: Geometry },
 }
 
@@ -1022,8 +1023,8 @@ fn serve_input(screen: Arc<Screen>) {
         };
         let mut held = HeldInput::default();
         while let Ok(message) = read_message::<InputDelivery>(&mut pipe) {
-            let mut text_applied = None;
-            let text = matches!(&message, InputDelivery::Text { .. });
+            let mut applied = false;
+            let confirmed = matches!(&message, InputDelivery::Text { .. } | InputDelivery::Click { .. });
             on_active_desktop(|| match message {
                 InputDelivery::Release => held.release(),
                 InputDelivery::Apply { event, display } => {
@@ -1035,12 +1036,17 @@ fn serve_input(screen: Arc<Screen>) {
                     }
                 }
                 InputDelivery::Text { text, display } => {
-                    text_applied = Some(screen.current().is_some_and(|frame| {
+                    applied = screen.current().is_some_and(|frame| {
                         frame.geometry == display && frame.captured.elapsed() < Duration::from_secs(1)
-                    }) && held.apply_text(text, display, false).try_recv().unwrap_or(false));
+                    }) && held.apply_text(text, display, false).try_recv().unwrap_or(false);
+                }
+                InputDelivery::Click { x, y, button, display } => {
+                    applied = screen.current().is_some_and(|frame| {
+                        frame.geometry == display && frame.captured.elapsed() < Duration::from_secs(1)
+                    }) && held.apply_click(x, y, button, display, false).try_recv().unwrap_or(false);
                 }
             });
-            if text && write_message(&mut pipe, &text_applied.unwrap_or(false)).is_err() {
+            if confirmed && write_message(&mut pipe, &applied).is_err() {
                 break;
             }
         }
@@ -1176,7 +1182,7 @@ struct QueuedInput {
     reply: Option<oneshot::Sender<bool>>,
 }
 
-fn read_text_result(pipe: &mut File) -> Result<bool> {
+fn read_input_result(pipe: &mut File) -> Result<bool> {
     let deadline = Instant::now() + Duration::from_millis(650);
     loop {
         let mut prefix = [0u8; 9];
@@ -1187,12 +1193,12 @@ fn read_text_result(pipe: &mut File) -> Result<bool> {
         }
         if read >= 4 {
             let size = u32::from_le_bytes(prefix[..4].try_into().unwrap());
-            ensure!((4..=5).contains(&size), "invalid text receipt");
+            ensure!((4..=5).contains(&size), "invalid input receipt");
             if read >= 4 + size {
                 return read_message(pipe);
             }
         }
-        ensure!(Instant::now() < deadline, "text receipt expired");
+        ensure!(Instant::now() < deadline, "input receipt expired");
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -1231,7 +1237,7 @@ impl InputProxy {
                     }
                     let result = connection.as_mut().context("input desktop unavailable").and_then(|pipe| {
                         write_message(pipe, &action.delivery)?;
-                        if action.reply.is_some() { read_text_result(pipe) } else { Ok(true) }
+                        if action.reply.is_some() { read_input_result(pipe) } else { Ok(true) }
                     });
                     if result.is_err() {
                         connection = None;
@@ -1253,6 +1259,10 @@ impl InputProxy {
 
     pub fn text(&self, text: String, display: Geometry, reply: oneshot::Sender<bool>) {
         self.queue(InputDelivery::Text { text, display }, Some(reply));
+    }
+
+    pub fn click(&self, x: f32, y: f32, button: u8, display: Geometry, reply: oneshot::Sender<bool>) {
+        self.queue(InputDelivery::Click { x, y, button, display }, Some(reply));
     }
 
     fn queue(&self, delivery: InputDelivery, reply: Option<oneshot::Sender<bool>>) {

@@ -9,14 +9,9 @@ import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
@@ -32,13 +27,14 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 
-private const val github = "https://api.github.com/repos/ecoded99/rill"
+private const val githubLatest = "https://api.github.com/repos/ecoded99/rill/releases/latest"
+private const val githubDownloads = "https://github.com/ecoded99/rill/releases/download"
 private const val apkType = "application/vnd.android.package-archive"
 private const val apkLimit = 128L * 1024 * 1024
 private val releaseVersion = Regex("v(\\d+)\\.(\\d+)\\.(\\d+)")
 private val digestPattern = Regex("sha256:[0-9a-f]{64}")
 
-internal data class AndroidUpdate(val version: String, val id: Long, val size: Long, val digest: String)
+internal data class AndroidUpdate(val version: String, val size: Long, val digest: String)
 
 internal fun androidUpdate(release: JSONObject, installedVersion: String): AndroidUpdate? {
     fun parts(tag: String): List<Int> = releaseVersion.matchEntire(tag)?.groupValues?.drop(1)
@@ -54,15 +50,14 @@ internal fun androidUpdate(release: JSONObject, installedVersion: String): Andro
         ?: throw IOException("The release is missing its Android APK.")
     val size = asset.getLong("size")
     val digest = asset.getString("digest")
-    val id = asset.getLong("id")
-    if (id <= 0 || size !in 1L..apkLimit || !digestPattern.matches(digest)) {
+    if (size !in 1L..apkLimit || !digestPattern.matches(digest)) {
         throw IOException("GitHub returned invalid Android download information.")
     }
-    return AndroidUpdate(tag.removePrefix("v"), id, size, digest.removePrefix("sha256:"))
+    return AndroidUpdate(tag.removePrefix("v"), size, digest.removePrefix("sha256:"))
 }
 
-private fun <T> githubRequest(path: String, token: String, accept: String, read: (InputStream) -> T): T {
-    var url = URL(github + path)
+private fun <T> githubRequest(endpoint: String, accept: String, read: (InputStream) -> T): T {
+    var url = URL(endpoint)
     repeat(5) {
         val connection = url.openConnection() as HttpURLConnection
         try {
@@ -71,8 +66,7 @@ private fun <T> githubRequest(path: String, token: String, accept: String, read:
             connection.readTimeout = 30_000
             connection.setRequestProperty("Accept", accept)
             connection.setRequestProperty("User-Agent", "Rill-Android")
-            if (url.host == "api.github.com" && token.isNotEmpty()) {
-                connection.setRequestProperty("Authorization", "Bearer $token")
+            if (url.host == "api.github.com") {
                 connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
             }
             when (val status = connection.responseCode) {
@@ -85,7 +79,8 @@ private fun <T> githubRequest(path: String, token: String, accept: String, read:
                         throw IOException("GitHub returned an unexpected download location.")
                     }
                 }
-                401, 403, 404 -> throw IOException("GitHub denied access. Check that your token can read Contents in ecoded99/rill.")
+                403, 429 -> throw IOException("GitHub is limiting update requests. Try again later.")
+                404 -> throw IOException("The release is unavailable on GitHub.")
                 else -> throw IOException("GitHub returned HTTP $status.")
             }
         } finally {
@@ -123,12 +118,12 @@ private fun verifyApk(context: Context, file: File, update: AndroidUpdate) {
     }
 }
 
-private fun downloadUpdate(context: Context, token: String, update: AndroidUpdate): File {
+private fun downloadUpdate(context: Context, update: AndroidUpdate): File {
     val directory = File(context.cacheDir, "rill-update").apply { mkdirs() }
     val partial = File.createTempFile("download-", ".apk", directory)
     try {
         val hash = MessageDigest.getInstance("SHA-256")
-        val size = githubRequest("/releases/assets/${update.id}", token, "application/octet-stream") { input ->
+        val size = githubRequest("$githubDownloads/v${update.version}/Rill-Android.apk", "application/octet-stream") { input ->
             partial.outputStream().use { copyBounded(input, it, update.size, hash) }
         }
         val digest = hash.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
@@ -147,14 +142,12 @@ internal fun AppUpdates() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var open by remember { mutableStateOf(false) }
-    var token by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var update by remember { mutableStateOf<AndroidUpdate?>(null) }
     fun close() {
         if (busy) return
         open = false
-        token = ""
         message = ""
         update = null
     }
@@ -175,22 +168,16 @@ internal fun AppUpdates() {
         title = { Text("App updates") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Installed version ${BuildConfig.VERSION_NAME}. For the private Rill repository, use a GitHub token with read access to Contents.")
-                OutlinedTextField(token, { token = it.trim().take(512); update = null; message = "" },
-                    label = { Text("GitHub token") }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-                    enabled = !busy, visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                Text("Installed version ${BuildConfig.VERSION_NAME}. Updates come from GitHub Releases.")
                 if (message.isNotEmpty()) Text(message)
             }
         },
         confirmButton = {
             val available = update
             TextButton(enabled = !busy, onClick = {
-                val credential = token
                 if (available == null) runUpdate("Checking GitHub…") {
                     update = withContext(Dispatchers.IO) {
-                        if (credential.any { it.isWhitespace() || it.isISOControl() }) throw IOException("Enter a valid GitHub token.")
-                        githubRequest("/releases/latest", credential, "application/vnd.github+json") { input ->
+                        githubRequest(githubLatest, "application/vnd.github+json") { input ->
                             val json = java.io.ByteArrayOutputStream()
                             copyBounded(input, json, 1024 * 1024)
                             androidUpdate(JSONObject(json.toString("UTF-8")), BuildConfig.VERSION_NAME)
@@ -202,11 +189,10 @@ internal fun AppUpdates() {
                     context.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                         Uri.parse("package:${context.packageName}")))
                 } else runUpdate("Downloading and verifying Rill ${available.version}…") {
-                    val apk = withContext(Dispatchers.IO) { downloadUpdate(context, credential, available) }
+                    val apk = withContext(Dispatchers.IO) { downloadUpdate(context, available) }
                     val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", apk)
                     context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, apkType)
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                    token = ""
                     update = null
                     message = "Review the update in Android’s installer."
                 }

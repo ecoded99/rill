@@ -9,6 +9,7 @@
 /android/local.properties
 /scripts/__pycache__/
 /.rill-test/
+/.codex-attachments/
 /.playwright-cli/
 /output/
 **/.env

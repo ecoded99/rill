@@ -134,9 +134,7 @@
     <dialog id="updates-dialog" aria-labelledby="updates-title">
       <form id="updates-form">
         <h2 id="updates-title">App updates</h2>
-        <p class="muted">For the private Rill repository, use a GitHub token with read access to Contents. Rill restarts when you install an update.</p>
-        <label for="updates-token">GitHub token</label>
-        <input id="updates-token" type="password" autocomplete="off" maxlength="512" />
+        <p class="muted">Updates come from GitHub Releases. Rill restarts when you install an update.</p>
         <p id="updates-status" class="muted" role="status"></p>
         <div class="dialog-actions"><button id="close-updates" type="button" class="button">Close</button><button id="apply-update" class="button primary">Check for updates</button></div>
       </form>

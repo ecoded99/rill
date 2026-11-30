@@ -64,6 +64,7 @@ $androidAsset = $release.assets | Where-Object { $_.name -eq $apk.Name -and $_.s
 if (!$release.draft -or !$windowsAsset -or !$androidAsset) { throw 'The draft is missing a verified binary.' }
 
 $manifestPath = Join-Path $output 'latest.json'
+# v0.2.1 expects the API asset URL and supplies a GitHub token.
 $manifest = @{
     version = $version
     platforms = @{
@@ -74,6 +75,17 @@ $manifest = @{
     }
 } | ConvertTo-Json -Depth 5
 [IO.File]::WriteAllText($manifestPath, $manifest)
+$publicManifestPath = Join-Path $output 'latest-public.json'
+$publicManifest = @{
+    version = $version
+    platforms = @{
+        'windows-x86_64' = @{
+            signature = $sig
+            url = "https://github.com/$repo/releases/download/$Tag/$($installer.Name)"
+        }
+    }
+} | ConvertTo-Json -Depth 5
+[IO.File]::WriteAllText($publicManifestPath, $publicManifest)
 $checksums = Join-Path $output 'SHA256SUMS.txt'
 $windowsHash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 $androidHash = (Get-FileHash -LiteralPath $apk.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -81,5 +93,5 @@ if ($windowsAsset.digest -ne "sha256:$windowsHash" -or $androidAsset.digest -ne 
     throw 'The uploaded binaries do not match the local checksums.'
 }
 [IO.File]::WriteAllText($checksums, "$windowsHash  $($installer.Name)`n$androidHash  $($apk.Name)`n")
-Invoke-GitHub release upload $Tag $manifestPath $checksums --repo $repo --clobber
+Invoke-GitHub release upload $Tag $manifestPath $publicManifestPath $checksums --repo $repo --clobber
 Invoke-GitHub release edit $Tag --repo $repo --draft=false --latest

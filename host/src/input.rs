@@ -23,6 +23,7 @@ pub enum Input {
         button: u8,
         down: bool,
     },
+    Click { x: f32, y: f32, button: u8 },
     Scroll {
         x: f32,
         y: f32,
@@ -113,6 +114,21 @@ impl HeldInput {
         receipt
     }
 
+    pub fn apply_click(&mut self, x: f32, y: f32, button: u8, display: Geometry, synthetic: bool) -> oneshot::Receiver<bool> {
+        let (reply, receipt) = oneshot::channel();
+        if button >= 3 || display.point(x, y).is_none() || self.buttons.contains(&button) {
+            let _ = reply.send(false);
+            return receipt;
+        }
+        #[cfg(windows)]
+        if let Some(service) = &self.service {
+            service.click(x, y, button, display, reply);
+            return receipt;
+        }
+        let _ = reply.send(synthetic || native::click(display, x, y, button));
+        receipt
+    }
+
     pub fn release(&mut self) {
         #[cfg(windows)]
         if let Some(service) = &self.service {
@@ -156,8 +172,14 @@ mod native {
     }
 
     pub fn position_valid(display: Geometry, x: f32, y: f32) -> bool {
+        absolute_position(display, x, y).is_some_and(|(x, y)| send(mouse_event(
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0, x, y,
+        )))
+    }
+
+    fn absolute_position(display: Geometry, x: f32, y: f32) -> Option<(i32, i32)> {
         let Some((x, y)) = display.point(x, y) else {
-            return false;
+            return None;
         };
         let (left, top, width, height, on_monitor) = unsafe {
             let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -176,7 +198,7 @@ mod native {
             bounds
         };
         if !on_monitor || width <= 1 || height <= 1 {
-            return false;
+            return None;
         }
         let display_x = x - left;
         let display_y = y - top;
@@ -184,33 +206,41 @@ mod native {
             (i64::from(display_x) * 65_535 / i64::from(width - 1)).clamp(0, 65_535) as i32;
         let absolute_y =
             (i64::from(display_y) * 65_535 / i64::from(height - 1)).clamp(0, 65_535) as i32;
-        mouse(
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-            0,
-            absolute_x,
-            absolute_y,
-        )
+        Some((absolute_x, absolute_y))
     }
 
-    pub fn button(button: u8, down: bool) -> bool {
-        let flags = match (button, down) {
+    fn button_flags(button: u8, down: bool) -> MOUSE_EVENT_FLAGS {
+        match (button, down) {
             (0, true) => MOUSEEVENTF_LEFTDOWN,
             (0, false) => MOUSEEVENTF_LEFTUP,
             (1, true) => MOUSEEVENTF_MIDDLEDOWN,
             (1, false) => MOUSEEVENTF_MIDDLEUP,
             (2, true) => MOUSEEVENTF_RIGHTDOWN,
             (2, false) => MOUSEEVENTF_RIGHTUP,
-            _ => return false,
-        };
-        mouse(flags, 0, 0, 0)
+            _ => unreachable!("validated mouse button"),
+        }
+    }
+
+    pub fn click(display: Geometry, x: f32, y: f32, button: u8) -> bool {
+        let Some((x, y)) = absolute_position(display, x, y) else { return false; };
+        let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        let input = [mouse_event(flags | button_flags(button, true), 0, x, y),
+            mouse_event(button_flags(button, false), 0, 0, 0)];
+        let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
+        if sent == 1 { self::button(button, false); }
+        sent == input.len() as u32
+    }
+
+    pub fn button(button: u8, down: bool) -> bool {
+        button < 3 && send(mouse_event(button_flags(button, down), 0, 0, 0))
     }
 
     pub fn scroll(dy: i32) {
-        mouse(MOUSEEVENTF_WHEEL, dy as u32, 0, 0);
+        send(mouse_event(MOUSEEVENTF_WHEEL, dy as u32, 0, 0));
     }
 
-    fn mouse(flags: MOUSE_EVENT_FLAGS, data: u32, x: i32, y: i32) -> bool {
-        send(INPUT {
+    fn mouse_event(flags: MOUSE_EVENT_FLAGS, data: u32, x: i32, y: i32) -> INPUT {
+        INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
@@ -221,7 +251,7 @@ mod native {
                     ..Default::default()
                 },
             },
-        })
+        }
     }
 
     pub fn key(key: u16, down: bool) -> bool {
@@ -293,6 +323,7 @@ mod native {
     pub fn position_valid(_: Geometry, _: f32, _: f32) -> bool {
         false
     }
+    pub fn click(_: Geometry, _: f32, _: f32, _: u8) -> bool { false }
     pub fn button(_: u8, _: bool) -> bool {
         false
     }

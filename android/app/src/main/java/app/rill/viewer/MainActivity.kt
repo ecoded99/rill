@@ -17,7 +17,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -37,12 +36,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.positionChanged
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.ui.platform.LocalDensity
@@ -59,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -183,6 +183,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         send = { event, fields -> session?.input(event, fields) == true },
         sendMove = { fields, dragging -> session?.input("move", fields, orderedMove = dragging) == true },
         sendText = { session?.sendText(it) },
+        sendClick = { session?.sendClick(it) },
     )
     @Volatile private var lastFrame = 0L
     private var displayReady = false
@@ -276,6 +277,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
 
     override fun track(track: VideoTrack?) { this.track = track }
     override fun textResult(serial: Int, applied: Boolean) = remoteInput.keyboard.textResult(serial, applied)
+    override fun clickResult(serial: Int, applied: Boolean) = remoteInput.clickResult(serial, applied)
     override fun picture(picture: Picture) {
         val previous = this.picture
         val inputChanged = previous != null &&
@@ -452,6 +454,9 @@ private fun Viewer(model: ViewerModel) {
                 center = camera.followPointer(center, pointer, zoom, fillMode, inset)
             }
         }
+        val clickAt = rememberUpdatedState<(Offset) -> Unit> { touch ->
+            camera.sourceAt(touch, center, zoom, fillMode)?.let { input.click(0, it) }
+        }
         val pinch = rememberUpdatedState<(TouchpadAction.Zoom) -> Unit> { action ->
             transform(action.at, action.pan, action.factor)
         }
@@ -473,87 +478,95 @@ private fun Viewer(model: ViewerModel) {
                     true
                 }
             }, contentAlignment = Alignment.Center) {
-            Box(Modifier.size(with(density) { camera.width.toDp() }, with(density) { camera.height.toDp() })
-                .graphicsLayer {
-                    val focus = camera.centerAt(center, zoom, fillMode)
-                    val translation = camera.screenDelta(Offset(.5f, .5f) - focus, zoom)
-                    scaleX = zoom
-                    scaleY = zoom
-                    translationX = translation.x
-                    translationY = translation.y
-                }) {
-                val egl = model.eglContext
-                if (egl != null) Video(model, egl, Modifier.fillMaxSize())
-                if (model.showBitmap) {
-                    model.bitmap?.let { Image(it.asImageBitmap(), "Remote screen", Modifier.fillMaxSize(),
-                        contentScale = ContentScale.FillBounds) }
+            val egl = model.eglContext
+            if (egl != null) Video(model, egl, Modifier.matchParentSize().layout { measurable, constraints ->
+                val projected = camera.screenDelta(Offset(1f, 1f), zoom)
+                // Measure the video at its zoomed size, bounded by the source and texture size.
+                val buffer = camera.videoSize(zoom, picture?.let { IntSize(it.sourceWidth, it.sourceHeight) })
+                val video = measurable.measure(Constraints.fixed(buffer.width, buffer.height))
+                layout(constraints.maxWidth, constraints.maxHeight) {
+                    val origin = camera.screenOrigin(center, zoom, fillMode)
+                    video.placeWithLayer(0, 0) {
+                        transformOrigin = TransformOrigin(0f, 0f)
+                        scaleX = projected.x / buffer.width
+                        scaleY = projected.y / buffer.height
+                        translationX = origin.x
+                        translationY = origin.y
+                    }
                 }
-                if (picture != null) {
-                    if (model.showBitmap) {
-                        val sourceW = picture.sourceWidth
-                        val sourceH = picture.sourceHeight
-                        val tileBounds by remember(viewport, sourceW, sourceH) {
-                            derivedStateOf(structuralEqualityPolicy()) {
-                                val v = viewport.value
-                                // Re-record the layer only when a new row or column can enter view.
-                                val cell = 128
-                                IntRect((v.left * sourceW).toInt() / cell * cell,
-                                    (v.top * sourceH).toInt() / cell * cell,
-                                    ceil(v.right * sourceW / cell).toInt() * cell,
-                                    ceil(v.bottom * sourceH / cell).toInt() * cell)
-                            }
+            })
+            if (picture != null) {
+                if (model.showBitmap) {
+                    val sourceW = picture.sourceWidth
+                    val sourceH = picture.sourceHeight
+                    val tileBounds by remember(viewport, sourceW, sourceH) {
+                        derivedStateOf(structuralEqualityPolicy()) {
+                            val v = viewport.value
+                            // Re-record the layer only when a new row or column can enter view.
+                            val cell = 128
+                            IntRect((v.left * sourceW).toInt() / cell * cell,
+                                (v.top * sourceH).toInt() / cell * cell,
+                                ceil(v.right * sourceW / cell).toInt() * cell,
+                                ceil(v.bottom * sourceH / cell).toInt() * cell)
                         }
-                        Canvas(Modifier.fillMaxSize().graphicsLayer()) {
-                            android.os.Trace.beginSection("Rill.drawDetail")
-                            try {
-                                val bounds = tileBounds
-                                for (tile in model.detailTiles.values) {
-                                    if (tile.x >= bounds.right || tile.x + tile.width <= bounds.left ||
-                                        tile.y >= bounds.bottom || tile.y + tile.height <= bounds.top) continue
-                                    val left = (tile.x * size.width / sourceW).roundToInt()
-                                    val top = (tile.y * size.height / sourceH).roundToInt()
-                                    val right = ((tile.x + tile.width) * size.width / sourceW).roundToInt()
-                                    val bottom = ((tile.y + tile.height) * size.height / sourceH).roundToInt()
-                                    if (right > left && bottom > top) drawImage(tile.bitmap.asImageBitmap(),
-                                        dstOffset = IntOffset(left, top), dstSize = IntSize(right - left, bottom - top))
-                                }
-                                // Paint the transient preview only over cells that still lack its
-                                // spatial detail. A cached sharp cell always wins, even on a return pan.
-                                model.readingStrip?.let { strip ->
-                                    val px = size.width / sourceW
-                                    val py = size.height / sourceH
-                                    val origin = IntOffset((strip.x*px).roundToInt(), (strip.y*py).roundToInt())
-                                    val endX = strip.x + strip.width
-                                    val endY = strip.y + strip.height
-                                    val target = IntSize((endX*px).roundToInt()-origin.x, (endY*py).roundToInt()-origin.y)
-                                    for (y in strip.y/128*128 until endY step 128) {
-                                        for (x in strip.x/128*128 until endX step 128) {
-                                            val cell = model.detailTiles[y*sourceW+x]
-                                            if (cell != null && cell.bitmap.width*strip.width >= strip.bitmap.width*cell.width &&
-                                                cell.bitmap.height*strip.height >= strip.bitmap.height*cell.height) continue
-                                            clipRect((x*px).roundToInt().toFloat(), (y*py).roundToInt().toFloat(),
-                                                ((x+128)*px).roundToInt().toFloat(), ((y+128)*py).roundToInt().toFloat()) {
-                                                drawImage(strip.bitmap.asImageBitmap(), dstOffset=origin, dstSize=target)
-                                            }
+                    }
+                    Canvas(Modifier.matchParentSize().semantics { contentDescription = "Remote screen" }) {
+                        android.os.Trace.beginSection("Rill.drawDetail")
+                        try {
+                            val origin = camera.screenOrigin(center, zoom, fillMode)
+                            val projected = camera.screenDelta(Offset(1f, 1f), zoom)
+                            fun projectX(x: Int) = (origin.x + x * projected.x / sourceW).roundToInt()
+                            fun projectY(y: Int) = (origin.y + y * projected.y / sourceH).roundToInt()
+                            val pictureOrigin = IntOffset(projectX(0), projectY(0))
+                            model.bitmap?.let { bitmap ->
+                                drawImage(bitmap.asImageBitmap(), dstOffset = pictureOrigin,
+                                    dstSize = IntSize(projectX(sourceW) - pictureOrigin.x, projectY(sourceH) - pictureOrigin.y))
+                            }
+                            val bounds = tileBounds
+                            for (tile in model.detailTiles.values) {
+                                if (tile.x >= bounds.right || tile.x + tile.width <= bounds.left ||
+                                    tile.y >= bounds.bottom || tile.y + tile.height <= bounds.top) continue
+                                val left = projectX(tile.x)
+                                val top = projectY(tile.y)
+                                val right = projectX(tile.x + tile.width)
+                                val bottom = projectY(tile.y + tile.height)
+                                if (right > left && bottom > top) drawImage(tile.bitmap.asImageBitmap(),
+                                    dstOffset = IntOffset(left, top), dstSize = IntSize(right - left, bottom - top))
+                            }
+                            // Paint the transient preview only over cells that still lack its
+                            // spatial detail. A cached sharp cell always wins, even on a return pan.
+                            model.readingStrip?.let { strip ->
+                                val origin = IntOffset(projectX(strip.x), projectY(strip.y))
+                                val endX = strip.x + strip.width
+                                val endY = strip.y + strip.height
+                                val target = IntSize(projectX(endX)-origin.x, projectY(endY)-origin.y)
+                                for (y in strip.y/128*128 until endY step 128) {
+                                    for (x in strip.x/128*128 until endX step 128) {
+                                        val cell = model.detailTiles[y*sourceW+x]
+                                        if (cell != null && cell.bitmap.width*strip.width >= strip.bitmap.width*cell.width &&
+                                            cell.bitmap.height*strip.height >= strip.bitmap.height*cell.height) continue
+                                        clipRect(projectX(x).toFloat(), projectY(y).toFloat(),
+                                            projectX(x+128).toFloat(), projectY(y+128).toFloat()) {
+                                            drawImage(strip.bitmap.asImageBitmap(), dstOffset=origin, dstSize=target)
                                         }
                                     }
                                 }
-                            } finally { android.os.Trace.endSection() }
-                        }
+                            }
+                        } finally { android.os.Trace.endSection() }
                     }
-                    Canvas(Modifier.fillMaxSize()) {
-                        val pointer = model.remoteInput.pointer ?: if (picture.pointerX != null && picture.pointerY != null)
-                            Offset(picture.pointerX, picture.pointerY) else null
-                        if (pointer != null) {
-                            val point = Offset(size.width * pointer.x, size.height * pointer.y)
-                            drawCircle(Color(0xff102522), 3.dp.toPx() / zoom, point)
-                            drawCircle(Color.White, 2.dp.toPx() / zoom, point)
-                        }
+                }
+                Canvas(Modifier.matchParentSize()) {
+                    val pointer = model.remoteInput.pointer ?: if (picture.pointerX != null && picture.pointerY != null)
+                        Offset(picture.pointerX, picture.pointerY) else null
+                    if (pointer != null) {
+                        val point = camera.screenOrigin(center, zoom, fillMode) + camera.screenDelta(pointer, zoom)
+                        drawCircle(Color(0xff102522), 3.dp.toPx(), point)
+                        drawCircle(Color.White, 2.dp.toPx(), point)
                     }
                 }
             }
             if (model.host?.canControl == true && input.touchpad) {
-                Box(Modifier.matchParentSize().remoteTouchpad(input, camera, movePointer, pinch, settlePinch))
+                Box(Modifier.matchParentSize().remoteTouchpad(input, camera, movePointer, clickAt, pinch, settlePinch))
             } else Box(Modifier.matchParentSize()
                 .pointerInput(camera, picture?.display, picture?.inputRevision) {
                     detectTapGestures(onTap = { toolsOpen = !toolsOpen }, onDoubleTap = { point ->
@@ -565,7 +578,7 @@ private fun Viewer(model: ViewerModel) {
                     detectViewerTransform(::transform) { model.focus(viewport.value, settled = true) }
                 })
             PanIndicators(viewport, Modifier.matchParentSize())
-            model.connectionFeedback.message?.let { message ->
+            (model.connectionFeedback.message ?: input.clickMessage)?.let { message ->
                 Surface(
                     modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(12.dp),
                     color = Color(0xff202527), contentColor = Color.White, shape = RoundedCornerShape(12.dp),

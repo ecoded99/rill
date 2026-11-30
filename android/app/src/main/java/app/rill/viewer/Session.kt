@@ -52,6 +52,7 @@ data class Picture(
     val display: String? = null,
     val holdVideo: Boolean = false,
     val orderedDrag: Boolean = false,
+    val clickReceipt: Boolean = false,
 )
 
 data class Viewport(val left: Float, val top: Float, val right: Float, val bottom: Float,
@@ -81,6 +82,7 @@ internal interface SessionListener {
     fun track(track: VideoTrack?)
     fun picture(picture: Picture)
     fun textResult(serial: Int, applied: Boolean)
+    fun clickResult(serial: Int, applied: Boolean)
     fun displays(catalog: DisplayCatalog?)
     fun patch(bitmap: Bitmap)
     fun detail(tile: DetailTile)
@@ -205,6 +207,7 @@ internal class Session(
         sendInput(event, fields, orderedMove) != null
 
     fun sendText(text: String): Int? = sendInput("text", JSONObject().put("text", text))
+    fun sendClick(fields: JSONObject): Int? = sendInput("click", fields)
 
     fun pictureDisplayed() {
         recovery = Recovery.Playing
@@ -478,6 +481,9 @@ internal class Session(
             "text_result" -> if (path == active) {
                 listener.textResult(data.getInt("serial"), data.getBoolean("applied"))
             }
+            "click_result" -> if (path == active) {
+                listener.clickResult(data.getInt("serial"), data.getBoolean("applied"))
+            }
             "status" -> if (path == active) {
                 reportedWait = null
                 if (recovery == Recovery.Waiting && recoveryDeadline == null) recoveryDeadline = now() + 4000
@@ -521,7 +527,8 @@ internal class Session(
                 val picture = Picture(mode, generation, width, height, x, y,
                     data.optInt("source_width", width), data.optInt("source_height", height),
                     inputRevision = data.optInt("revision"), textInput = data.optBoolean("text_input"),
-                    display = display, holdVideo = holdVideo, orderedDrag = data.optBoolean("ordered_drag"))
+                    display = display, holdVideo = holdVideo, orderedDrag = data.optBoolean("ordered_drag"),
+                    clickReceipt = data.optBoolean("click_receipt"))
                 current = picture
                 if (newGeneration || previous?.mode != mode) refreshStatsMode()
                 listener.picture(picture)

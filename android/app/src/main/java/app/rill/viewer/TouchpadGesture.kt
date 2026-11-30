@@ -7,7 +7,7 @@ import kotlin.math.abs
 internal sealed interface TouchpadAction {
     data class Move(val delta: Offset, val startDrag: Boolean = false) : TouchpadAction
     data class Scroll(val delta: Int) : TouchpadAction
-    data class Click(val button: Int) : TouchpadAction
+    data class Click(val button: Int, val at: Offset? = null) : TouchpadAction
     data class Zoom(val at: Offset, val pan: Offset, val factor: Float) : TouchpadAction
 }
 
@@ -47,7 +47,8 @@ internal class TouchpadGesture(
             else updatePair(changes, pressed, pairing)
         if (action != null) return action
         if (pressed == 0 && mode == Mode.Pending && tapPossible && heldMillis < holdMillis) {
-            return TouchpadAction.Click(if (origins.size == 1) 0 else 2)
+            return if (origins.size == 1) TouchpadAction.Click(0, changes.single().position)
+                else TouchpadAction.Click(2)
         }
         return null
     }

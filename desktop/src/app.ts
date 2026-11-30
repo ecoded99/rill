@@ -116,7 +116,6 @@ bindRemotePointerPreference(input("show-remote-pointer"), surface);
 
 if (nativeWindow) {
   const dialog = byId<HTMLDialogElement>("updates-dialog");
-  const token = input("updates-token");
   const apply = button("apply-update");
   const close = button("close-updates");
   let version: string | null = null;
@@ -131,31 +130,28 @@ if (nativeWindow) {
   dialog.oncancel = event => {
     if (close.disabled) event.preventDefault();
   };
-  dialog.onclose = () => { token.value = ""; resetUpdate(); };
-  token.oninput = resetUpdate;
+  dialog.onclose = resetUpdate;
   byId<HTMLFormElement>("updates-form").onsubmit = async event => {
     event.preventDefault();
     const candidate = version;
-    apply.disabled = close.disabled = token.disabled = true;
+    apply.disabled = close.disabled = true;
     try {
       if (candidate) {
         if (activeRemote) throw new Error("Disconnect from the remote PC before installing the update.");
         text("updates-status", `Downloading and verifying Rill ${candidate}…`);
-        await invoke("install_app_update", { token: token.value, version: candidate });
-        token.value = "";
+        await invoke("install_app_update", { version: candidate });
         text("updates-status", "Follow the Windows installer to finish updating.");
       } else {
         text("updates-status", "Checking GitHub…");
-        version = await invoke<string | null>("check_app_update", { token: token.value });
+        version = await invoke<string | null>("check_app_update");
         text("updates-status", version ? `Rill ${version} is available.` : "Rill is up to date.");
-        if (!version) token.value = "";
       }
     } catch (error) {
       version = null;
       text("updates-status", asError(error));
     } finally {
       apply.textContent = version ? `Install Rill ${version}` : "Check for updates";
-      apply.disabled = close.disabled = token.disabled = false;
+      apply.disabled = close.disabled = false;
     }
   };
 }

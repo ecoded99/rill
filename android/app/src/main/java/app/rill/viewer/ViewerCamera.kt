@@ -31,6 +31,23 @@ internal class ViewerCamera(val window: IntSize, aspect: Float) {
     fun screenDelta(sourceDelta: Offset, zoom: Float) =
         Offset(sourceDelta.x * width * zoom, sourceDelta.y * height * zoom)
 
+    fun screenOrigin(point: Offset, zoom: Float, fill: Boolean): Offset =
+        Offset(window.width / 2f, window.height / 2f) - screenDelta(centerAt(point, zoom, fill), zoom)
+
+    fun sourceAt(touch: Offset, point: Offset, zoom: Float, fill: Boolean): Offset? {
+        val source = sourceDelta(touch - screenOrigin(point, zoom, fill), zoom)
+        return source.takeIf { it.x in 0f..1f && it.y in 0f..1f }
+    }
+
+    fun videoSize(zoom: Float, source: IntSize?): IntSize {
+        val projected = screenDelta(Offset(1f, 1f), zoom)
+        val sampling = minOf(1f, (source?.width ?: projected.x.toInt()) / projected.x,
+            (source?.height ?: projected.y.toInt()) / projected.y,
+            3840f / maxOf(projected.x, projected.y))
+        return IntSize((projected.x * sampling).roundToInt().coerceAtLeast(1),
+            (projected.y * sampling).roundToInt().coerceAtLeast(1))
+    }
+
     fun followPointer(point: Offset, pointer: Offset, zoom: Float, fill: Boolean, inset: Float): Offset {
         val current = centerAt(point, zoom, fill)
         fun follow(center: Float, cursor: Float, clip: Int, fitted: Int): Float {

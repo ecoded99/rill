@@ -257,6 +257,7 @@ fn move_is_the_only_input_allowed_on_the_unordered_channel() {
     assert!(Channel::Fast.carries_input(&movement));
     assert!(!Channel::Pixels.carries_input(&movement));
     assert!(!Channel::Fast.carries_input(&Input::Release));
+    assert!(!Channel::Fast.carries_input(&Input::Click { x: 0.25, y: 0.75, button: 0 }));
     assert!(!Channel::Fast.carries_input(&Input::Button { x: 0.25, y: 0.75, button: 0, down: true }));
 }
 
@@ -838,6 +839,7 @@ async fn run_peer(
     let mut input_serial = 0u32;
     let mut text_serial = 0u32;
     let mut pending_text = None::<(u32, oneshot::Receiver<bool>, Instant)>;
+    let mut pending_clicks = Vec::<(u32, oneshot::Receiver<bool>, Instant)>::new();
     let mut input_revision = 0u32;
     let mut previous_display = None;
     let mut await_overview = false;
@@ -1003,6 +1005,25 @@ async fn run_peer(
                         let target = geometry.filter(|display| input_revision == revision
                             && (!await_overview || patches.overview_acked())
                             && rill.screen.current().is_some_and(|frame| frame.geometry == *display && frame.captured.elapsed() < Duration::from_secs(1)));
+                        if let Input::Click { x, y, button } = command {
+                            if let Some(display) = target.filter(|_| pending_clicks.len() < 8) {
+                                channel.accept_input_serial(&mut input_serial, serial);
+                                let mut receipt = leases.held.apply_click(x, y, button, display, rill.synthetic);
+                                if rill.synthetic {
+                                    let applied = receipt.try_recv().unwrap_or(false);
+                                    if applied && button == 0 { rill.screen.click_test_target(display, x, y); }
+                                    send(&channels.control, json!({"type":"click_result", "serial":serial, "applied":applied}));
+                                } else {
+                                    pending_clicks.push((serial, receipt, Instant::now()));
+                                }
+                                leases.last_input = Some(Instant::now());
+                                last_activity = Some(((x, y), Instant::now()));
+                                next_frame = Instant::now();
+                            } else {
+                                send(&channels.control, json!({"type":"click_result", "serial":serial, "applied":false}));
+                            }
+                            continue;
+                        }
                         if let Input::Text { text } = command {
                             if let Some(display) = target.filter(|_| serial > text_serial && pending_text.is_none()) {
                                 pending_text = Some((serial, leases.held.apply_text(text, display, rill.synthetic), Instant::now()));
@@ -1041,6 +1062,15 @@ async fn run_peer(
             }
             _ = tick.tick() => {
                 let now = Instant::now();
+                pending_clicks.retain_mut(|(serial, receipt, started)| {
+                    let applied = match receipt.try_recv() {
+                        Ok(applied) => applied,
+                        Err(oneshot::error::TryRecvError::Empty) if started.elapsed() < Duration::from_secs(3) => return true,
+                        Err(_) => false,
+                    };
+                    send(&channels.control, json!({"type":"click_result", "serial":*serial, "applied":applied}));
+                    false
+                });
                 if let Some((serial, receipt, started)) = &mut pending_text {
                     let applied = match receipt.try_recv() {
                         Ok(applied) => Some(applied),
@@ -1233,7 +1263,7 @@ async fn run_peer(
                         "display":crate::screen::source_id(frame.geometry.source),
                         "tile_cache":true,"detail_pipeline":true,"keep_view_lease":device.role == Role::View,
                         "compact_focus":device.role == Role::View || supports_fit_handoff, "text_input":true,
-                        "ordered_drag":device.role == Role::Control,
+                        "ordered_drag":device.role == Role::Control,"click_receipt":device.role == Role::Control,
                         "hold_video":hold_video,
                         "bitrate":bitrate, "rtt":feedback.rtt, "cursor":frame.cursor, "cursor_seq":cursor_seq,
                     }));
