@@ -3,22 +3,10 @@ package app.rill.viewer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.IntSize
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ViewerCameraTest {
-    @Test fun tapMapsThroughPortraitFillAndIgnoresFitBars() {
-        val camera = ViewerCamera(IntSize(600, 1000), 16f / 9f)
-        val center = Offset(.65f, .5f)
-        val zoom = camera.fillScale
-        val target = Offset(.72f, .27f)
-        val touch = camera.screenOrigin(center, zoom, true) + camera.screenDelta(target, zoom)
-        val mapped = checkNotNull(camera.sourceAt(touch, center, zoom, true))
-        assertEquals(target.x, mapped.x, .0001f)
-        assertEquals(target.y, mapped.y, .0001f)
-        assertNull(camera.sourceAt(Offset(300f, 20f), center, 1f, false))
-    }
 
     @Test fun portraitFillUsesTheZoomedVideoSize() {
         val camera = ViewerCamera(IntSize(640, 1080), 16f / 9f)

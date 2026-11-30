@@ -170,7 +170,7 @@ internal class RemoteInput(
 
     private fun button(button: Int, down: Boolean) = send("button", coordinates().put("button", button).put("down", down))
 
-    fun click(button: Int, point: Offset? = null) {
+    fun click(button: Int) {
         if (dragging) {
             reportClickFailure("Drop the held mouse button before clicking.")
             return
@@ -179,7 +179,6 @@ internal class RemoteInput(
             reportClickFailure("Wait for a live picture before clicking.")
             return
         }
-        if (point != null) pointer = point
         discardMove()
         if (picture()?.clickReceipt == true) {
             clickNotice?.cancel()
@@ -263,13 +262,16 @@ internal class RemoteInput(
         clickMessage = null
     }
 
+    fun resetPointer() {
+        pointer = null
+    }
+
     private fun releaseControls() {
         gestureEpoch++
         discardMove()
         send("release", JSONObject())
         dragging = false
         dragEpoch = null
-        pointer = null
         nextMove = 0
         heldKeys.clear()
     }
@@ -335,7 +337,6 @@ internal fun Modifier.remoteTouchpad(
     input: RemoteInput,
     camera: ViewerCamera,
     move: State<(Offset) -> Unit>,
-    clickAt: State<(Offset) -> Unit>,
     zoom: State<(TouchpadAction.Zoom) -> Unit>,
     settled: State<() -> Unit>,
 ) = pointerInput(input, camera) {
@@ -357,7 +358,7 @@ internal fun Modifier.remoteTouchpad(
                         move.value(action.delta)
                     }
                     is TouchpadAction.Scroll -> input.scroll(action.delta)
-                    is TouchpadAction.Click -> if (action.at != null) clickAt.value(action.at) else input.click(action.button)
+                    is TouchpadAction.Click -> input.click(action.button)
                     is TouchpadAction.Zoom -> {
                         zoom.value(action)
                         zoomed = true

@@ -1198,14 +1198,20 @@ async fn run_peer(
                 let fit_detail = detail_request.filter(|view| {
                     fast_fit && supports_fit_handoff && view.rendered().is_some()
                 });
+                // Keep the native tile stream alive while reading a zoomed area. Re-entering
+                // video for each burst of motion discards the cached detail across the whole view.
+                let zoom_detail = detail_request.filter(|view| {
+                    quick_updates && supports_fit_handoff && view.zoomed && view.rendered().is_some()
+                });
+                let handoff_detail = zoom_detail.or(fit_detail);
                 let was_holding_video = hold_video_until.is_some();
                 if fresh_geometry || !fast_fit {
                     fast_fit_since = None;
                     fit_handoff_failed = false;
                 }
                 if let Some(deadline) = hold_video_until {
-                    if fresh_geometry || fit_detail.is_none()
-                        || fit_detail.is_some_and(|view| patches.fit_refined(&frame, view)) {
+                    if fresh_geometry || handoff_detail.is_none()
+                        || handoff_detail.is_some_and(|view| patches.fit_refined(&frame, view)) {
                         hold_video_until = None;
                     } else if now >= deadline {
                         hold_video_until = None;
@@ -1220,7 +1226,8 @@ async fn run_peer(
                 } else {
                     false
                 };
-                let desired = if await_overview || quick_updates && !unzoomed_video && (!moving || copying) {
+                let desired = if await_overview || zoom_detail.is_some()
+                    || quick_updates && !unzoomed_video && (!moving || copying) {
                     Profile::Patches
                 } else { profile.current };
                 let mode_changed = configured != desired;
@@ -1234,7 +1241,7 @@ async fn run_peer(
                     last_cursor = None;
                     next_cursor = now;
                     if mode_changed {
-                        hold_video_until = (!fresh_geometry && fit_detail.is_some() && desired == Profile::Patches)
+                        hold_video_until = (!fresh_geometry && handoff_detail.is_some() && desired == Profile::Patches)
                             .then(|| now + Duration::from_secs(4));
                         video_since = (desired != Profile::Patches).then_some(now);
                         video_loss = 0.0;
@@ -1295,7 +1302,8 @@ async fn run_peer(
                     .or(frame.cursor).or(frame.activity).unwrap_or((0.5, 0.5));
                 if configured == Profile::Patches {
                     let quick = quick_updates && profile.current != Profile::Patches;
-                    let budget = if quick { (bitrate * 65 / 100).clamp(100_000, 480_000) } else { profile.patch_bandwidth };
+                    let ceiling = if zoom_detail.is_some() && profile.current >= Profile::Balanced { 1_600_000 } else { 480_000 };
+                    let budget = if quick { (bitrate * 65 / 100).clamp(100_000, ceiling) } else { profile.patch_bandwidth };
                     let settling = viewport_changed.is_some_and(|at| {
                         now.saturating_duration_since(at) < Duration::from_millis(700)
                     }) && detail_request.is_some_and(|view| view.progressive && view.zoomed);

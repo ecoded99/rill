@@ -224,10 +224,10 @@ mod native {
     pub fn click(display: Geometry, x: f32, y: f32, button: u8) -> bool {
         let Some((x, y)) = absolute_position(display, x, y) else { return false; };
         let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        let input = [mouse_event(flags | button_flags(button, true), 0, x, y),
+        let input = [mouse_event(flags, 0, x, y), mouse_event(button_flags(button, true), 0, 0, 0),
             mouse_event(button_flags(button, false), 0, 0, 0)];
         let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
-        if sent == 1 { self::button(button, false); }
+        if sent == 2 { self::button(button, false); }
         sent == input.len() as u32
     }
 

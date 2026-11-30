@@ -31,10 +31,13 @@ class RemoteInputTest {
         }
     }
 
-    @Test fun tapUsesTargetCoordinatesAndReportsRejectedClick() = runBlocking {
+    @Test fun tapUsesPointerCoordinatesAfterReleaseAndReportsRejectedClick() = runBlocking {
         val fixture = Fixture(this, confirmedClicks = true)
         val input = fixture.input
-        input.click(0, Offset(.25f, .75f))
+        input.move(Offset(-.25f, .25f))
+        input.release()
+        fixture.packets.clear()
+        input.click(0)
         assertEquals("click", fixture.packets.single().event)
         assertEquals(.25, fixture.packets.single().fields.getDouble("x"), .0001)
         assertEquals(.75, fixture.packets.single().fields.getDouble("y"), .0001)
@@ -124,7 +127,7 @@ class RemoteInputTest {
         assertEquals(listOf("button", "release"), fixture.packets.map { it.event })
     }
 
-    @Test fun inputResetClearsExplicitHoldAndPointerWhileTheRouteStaysReady() = runBlocking {
+    @Test fun inputReleaseClearsExplicitHoldAndPreservesPointerUntilSourceChanges() = runBlocking {
         val fixture = Fixture(this)
         val input = fixture.input
         val before = checkNotNull(input.beginGesture())
@@ -132,6 +135,8 @@ class RemoteInputTest {
         input.move(Offset(0.1f, 0f))
         input.release()
         assertFalse(input.dragging)
+        assertEquals(Offset(.6f, .5f), input.pointer)
+        input.resetPointer()
         assertNull(input.pointer)
         assertFalse(input.acceptsGesture(before))
         assertTrue(input.acceptsGesture(checkNotNull(input.beginGesture())))

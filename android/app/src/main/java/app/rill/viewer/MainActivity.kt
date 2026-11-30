@@ -178,7 +178,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
     private var session: Session? = null
     internal val remoteInput = RemoteInput(
         scope = viewModelScope,
-        ready = { host?.canControl == true && path != null && freshFrame && (picture?.inputRevision ?: 0) != 0 },
+        ready = { host?.canControl == true && path != null && displayReady && hasPicture && (picture?.inputRevision ?: 0) != 0 },
         picture = { picture },
         send = { event, fields -> session?.input(event, fields) == true },
         sendMove = { fields, dragging -> session?.input("move", fields, orderedMove = dragging) == true },
@@ -229,6 +229,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
     fun disconnect() {
         requestStats(false)
         if (remoteInput.touchpad) remoteInput.changeTouchpad(false) else remoteInput.release()
+        remoteInput.resetPointer()
         remoteInput.changeKeyboard(false)
         session?.close()
         session = null
@@ -282,14 +283,12 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         val previous = this.picture
         val inputChanged = previous != null &&
             (previous.display != picture.display || previous.inputRevision != picture.inputRevision)
-        val sourceChanged = previous?.display != null && picture.display != null &&
-            (previous.display != picture.display || previous.inputRevision != picture.inputRevision)
+        val sourceChanged = previous != null && previous.source != picture.source
         if (sourceChanged) {
+            remoteInput.resetPointer()
             hasPicture = false
             bitmap = null
             showBitmap = false
-        }
-        if (sourceChanged || previous != null && (picture.sourceWidth != previous.sourceWidth || picture.sourceHeight != previous.sourceHeight)) {
             clearDetail()
         }
         val streamChanged = picture.generation != previous?.generation || picture.mode != previous?.mode
@@ -299,7 +298,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
             picture.mode == "video" && frameAge() > 3200
         }
         if (streamChanged) lastFrame = 0
-        if (inputChanged || needsImage && freshFrame) remoteInput.release()
+        if (inputChanged || sourceChanged) remoteInput.release()
         if (needsImage && (freshFrame || sourceChanged)) {
             freshFrame = false
             connectionFeedback.waiting(ConnectionWait.Image, hasPicture)
@@ -329,7 +328,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
     override fun clearDetail() { detailTiles.clear(); readingStrip = null }
     override fun removeDetail(key: Int) { detailTiles.remove(key) }
     override fun waiting(reason: ConnectionWait) {
-        if (freshFrame) remoteInput.release()
+        if (displayReady) remoteInput.release()
         freshFrame = false
         displayReady = false
         lastFrame = 0
@@ -454,9 +453,6 @@ private fun Viewer(model: ViewerModel) {
                 center = camera.followPointer(center, pointer, zoom, fillMode, inset)
             }
         }
-        val clickAt = rememberUpdatedState<(Offset) -> Unit> { touch ->
-            camera.sourceAt(touch, center, zoom, fillMode)?.let { input.click(0, it) }
-        }
         val pinch = rememberUpdatedState<(TouchpadAction.Zoom) -> Unit> { action ->
             transform(action.at, action.pan, action.factor)
         }
@@ -566,7 +562,7 @@ private fun Viewer(model: ViewerModel) {
                 }
             }
             if (model.host?.canControl == true && input.touchpad) {
-                Box(Modifier.matchParentSize().remoteTouchpad(input, camera, movePointer, clickAt, pinch, settlePinch))
+                Box(Modifier.matchParentSize().remoteTouchpad(input, camera, movePointer, pinch, settlePinch))
             } else Box(Modifier.matchParentSize()
                 .pointerInput(camera, picture?.display, picture?.inputRevision) {
                     detectTapGestures(onTap = { toolsOpen = !toolsOpen }, onDoubleTap = { point ->
