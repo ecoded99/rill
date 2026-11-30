@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const dgram = require("node:dgram");
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
-const { mkdirSync, mkdtempSync, realpathSync, unlinkSync, writeFileSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, realpathSync, renameSync, unlinkSync, writeFileSync } = require("node:fs");
 const { join, resolve } = require("node:path");
 const { networkInterfaces, tmpdir } = require("node:os");
 const { setTimeout: pause } = require("node:timers/promises");
@@ -111,7 +111,7 @@ function startHost(exe, invite, extra = [], fixture) {
     host.once("error", fail);
     host.once("exit", code => fail(Error("Test host exited with code " + code)));
   });
-  return { host, code, topology };
+  return { host, code, topology, fixturePath: fixture ? env.RILL_SYNTHETIC_FRAME : undefined };
 }
 
 function patchMode(page, limit = 30_000, maxRate) {
@@ -205,14 +205,14 @@ async function benchmarkLink(page) {
   }
 }
 
-function stripeFixture(width) {
+function stripeFixture({ width, inverted = false }) {
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = width * 9 / 16;
   const context = canvas.getContext("2d");
-  context.fillStyle = "#222";
+  context.fillStyle = inverted ? "#ddd" : "#222";
   context.fillRect(0, 0, canvas.width, canvas.height);
-  context.fillStyle = "#ddd";
+  context.fillStyle = inverted ? "#222" : "#ddd";
   for (let x = 0; x < canvas.width; x += 8) context.fillRect(x, 0, 4, canvas.height);
   return canvas.toDataURL("image/webp", 1);
 }
@@ -435,7 +435,7 @@ async function main() {
         requestFailures.push({ method: response.request().method(), status: response.status() });
       }
     });
-    const fixture = startup ? await page.evaluate(stripeFixture, fixtureWidth) : undefined;
+    const fixture = startup ? await page.evaluate(stripeFixture, { width: fixtureWidth }) : undefined;
     local = startHost(exe, viewOnly || suite === "startup" ? "--view-invite" : "--control-invite",
       direct ? ["--cap-kbps", "128"] : [], fixture);
     const invitation = await local.code;
@@ -579,7 +579,48 @@ async function main() {
         assert.equal(first.width, 1280, "touchpad video must use the requested render size");
         await page.waitForFunction(() => window.rillLabStatus?.hold_video && window.rillLabStatus.compact_focus,
           undefined, { timeout: 10_000 });
-        console.log("Full-control touchpad session uses the physical viewport and stages sharp detail");
+        const inverted = await page.evaluate(stripeFixture, { width: fixtureWidth, inverted: true });
+        await page.evaluate(() => {
+          const { control, fast, pixels } = window.rillLabChannels;
+          window.rillLabZoomStatuses = [];
+          window.rillLabZoomBases = new Set();
+          control.addEventListener("message", ({ data }) => {
+            const packet = JSON.parse(data);
+            if (packet.type === "status") window.rillLabZoomStatuses.push(packet);
+          });
+          pixels.addEventListener("message", ({ data }) => {
+            const packet = new DataView(data);
+            if ([0, 1, 3, 4, 6, 8].includes(packet.getUint32(24, true))) {
+              window.rillLabZoomBases.add(packet.getUint32(4, true));
+            }
+          });
+          const focus = new DataView(new ArrayBuffer(31));
+          focus.setUint8(0, 82);
+          focus.setUint8(1, 86);
+          focus.setUint32(2, 2, true);
+          focus.setUint8(6, 1);
+          focus.setUint32(7, 1920, true);
+          focus.setUint32(11, 1080, true);
+          [.25, 0, .75, 1].forEach((value, index) => focus.setFloat32(15 + index * 4, value, true));
+          fast.send(focus.buffer);
+        });
+        await pause(750);
+        for (let frame = 0; frame < 10; frame++) {
+          const source = frame % 2 === 0 ? inverted : fixture;
+          const pending = local.fixturePath + ".next";
+          writeFileSync(pending, Buffer.from(source.split(",")[1], "base64"));
+          renameSync(pending, local.fixturePath);
+          await pause(400);
+        }
+        const observed = await page.evaluate(() => ({
+          modes: window.rillLabZoomStatuses.map(({ mode }) => mode),
+          generations: [...new Set(window.rillLabZoomStatuses.map(({ generation }) => generation))],
+          updatedBases: window.rillLabZoomBases.size,
+        }));
+        assert.ok(observed.modes.length >= 3 && observed.modes.every(mode => mode === "patches"), JSON.stringify(observed));
+        assert.equal(observed.generations.length, 1, "zoomed motion must preserve the patch generation");
+        assert.ok(observed.updatedBases >= 2, "zoomed motion must continue delivering changes");
+        console.log(JSON.stringify({ zoomedMotion: observed }));
         return;
       }
       if (wideDesktop) {

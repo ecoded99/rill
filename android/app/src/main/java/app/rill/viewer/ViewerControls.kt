@@ -163,7 +163,7 @@ private fun TouchHelp(canControl: Boolean, dismiss: () -> Unit) {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (canControl) {
                     Text("Touchpad gestures", style = MaterialTheme.typography.titleSmall)
-                    Text("Tap the item on the picture to click it. Swipe with one finger to move the pointer. Tap with two fingers to right-click at the pointer.")
+                    Text("Swipe with one finger to move the pointer. Tap once to click at the pointer. Tap with two fingers to right-click.")
                     Text("Slide two fingers together up or down to scroll. Pinch to zoom. Hold one finger briefly, then move it to drag.")
                     Text("Press Android Back to show hidden controls. In Session options, choose Switch to viewing to pan with one finger.")
                 }

@@ -53,7 +53,11 @@ data class Picture(
     val holdVideo: Boolean = false,
     val orderedDrag: Boolean = false,
     val clickReceipt: Boolean = false,
-)
+) {
+    internal val source get() = PictureSource(display, sourceWidth, sourceHeight)
+}
+
+internal data class PictureSource(val display: String?, val width: Int, val height: Int)
 
 data class Viewport(val left: Float, val top: Float, val right: Float, val bottom: Float,
                     val zoomed: Boolean, val renderWidth: Int, val renderHeight: Int)
@@ -124,8 +128,7 @@ internal class Session(
     private var current: Picture? = null
     private var inputSerial = 0
     private var displayCatalog: DisplayCatalog? = null
-    private var lastDisplay: String? = null
-    private var lastDisplayRevision: Int? = null
+    private var lastSource: PictureSource? = null
     private var working: Bitmap? = null
     private var overviewId = 0
     private var baseId = 0
@@ -407,7 +410,6 @@ internal class Session(
         recoveryDeadline = null
         if (recovery == Recovery.Playing) recovery = Recovery.Waiting
         displayCatalog = null
-        lastDisplayRevision = null
         listener.displays(null)
         activated = false
         sentViewport = -1
@@ -495,11 +497,9 @@ internal class Session(
                 val height = data.getInt("height")
                 val generation = data.getInt("generation")
                 val display = data.optString("display").takeUnless { data.isNull("display") }
-                val displayRevision = data.optInt("revision").takeIf { display != null }
-                val sourceChanged = lastDisplay != null && display != null && (lastDisplay != display ||
-                    lastDisplayRevision != null && lastDisplayRevision != displayRevision)
-                lastDisplay = display
-                lastDisplayRevision = displayRevision
+                val source = PictureSource(display, data.optInt("source_width", width), data.optInt("source_height", height))
+                val sourceChanged = lastSource?.let { it != source } == true
+                lastSource = source
                 if (sourceChanged) {
                     focusUpdate?.cancel()
                     focusUpdate = null
@@ -525,7 +525,7 @@ internal class Session(
                     pointer?.optDouble(0)?.toFloat() to pointer?.optDouble(1)?.toFloat()
                 } else current?.let { it.pointerX to it.pointerY } ?: (null to null)
                 val picture = Picture(mode, generation, width, height, x, y,
-                    data.optInt("source_width", width), data.optInt("source_height", height),
+                    source.width, source.height,
                     inputRevision = data.optInt("revision"), textInput = data.optBoolean("text_input"),
                     display = display, holdVideo = holdVideo, orderedDrag = data.optBoolean("ordered_drag"),
                     clickReceipt = data.optBoolean("click_receipt"))
