@@ -976,6 +976,10 @@ fn cursor_uses_shared_monitors_physical_bounds() {
     assert_eq!(display.relative_position(-1080, 877), Some((0.25, 0.5)));
     assert_eq!(display.relative_position(-1440, -403), Some((0.0, 0.0)));
     assert_eq!(display.relative_position(0, 877), None);
+    // Controller packets use picture coordinates, including on monitors above or left of primary.
+    assert_eq!(display.point(0.25, 0.5), Some((-1080, 877)));
+    assert_eq!(display.point(0.375, 0.25), Some((-900, 237)));
+    assert_eq!(display.point(1.0, 1.0), Some((-1, 2156)));
 }
 
 #[cfg(test)]

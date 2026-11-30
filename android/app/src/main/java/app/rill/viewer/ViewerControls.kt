@@ -95,7 +95,11 @@ internal fun ViewerControls(model: ViewerModel, top: Boolean, hide: () -> Unit, 
                         Text(model.host?.label.orEmpty(), style = MaterialTheme.typography.titleSmall,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                         val permission = if (canControl) "Full control" else "View only"
-                        val mode = if (model.remoteInput.touchpad) " · Touchpad" else ""
+                        val mode = when {
+                            !canControl -> ""
+                            model.remoteInput.touchpad -> " · Touchpad"
+                            else -> " · Viewing"
+                        }
                         Text("$permission$mode · ${(zoom * 100).roundToInt()}%", style = MaterialTheme.typography.bodySmall)
                         model.path?.let { route ->
                             Text(route.name, style = MaterialTheme.typography.bodySmall)
@@ -155,15 +159,15 @@ private fun TouchHelp(canControl: Boolean, dismiss: () -> Unit) {
         title = { Text("Touch help") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Viewing gestures", style = MaterialTheme.typography.titleSmall)
-                Text("Tap to show or hide controls. Pinch or double-tap to zoom, then drag to pan. Double-tap again to return to Fit.")
-                Text("Fit shows the whole desktop. Fill uses the available space. Drag to reveal the edges.")
                 if (canControl) {
                     Text("Touchpad gestures", style = MaterialTheme.typography.titleSmall)
-                    Text("In Session options, choose Use as touchpad. Swipe to move the pointer, tap to click, or tap with two fingers to right-click.")
-                    Text("Slide two fingers up or down to scroll. Hold one finger, then move it to drag.")
-                    Text("If the controls are hidden, press Android Back to show them. Choose Switch to viewing to zoom.")
+                    Text("Full-control sessions open in Touchpad mode. Swipe with one finger to move the pointer. Tap to click or tap with two fingers to right-click.")
+                    Text("Slide two fingers together up or down to scroll. Pinch to zoom. Hold one finger briefly, then move it to drag.")
+                    Text("Press Android Back to show hidden controls. In Session options, choose Switch to viewing to pan with one finger.")
                 }
+                Text("Viewing gestures", style = MaterialTheme.typography.titleSmall)
+                Text("Tap to show or hide controls. Drag to pan. Pinch or double-tap to zoom. Double-tap while zoomed to return to Fit.")
+                Text("Fit shows the whole desktop. Fill uses the available space. Drag to reveal the edges.")
             }
         },
         confirmButton = { TextButton(onClick = dismiss) { Text("Done") } },

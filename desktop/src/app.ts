@@ -114,6 +114,52 @@ focusRemote.onclick = () => {
 
 bindRemotePointerPreference(input("show-remote-pointer"), surface);
 
+if (nativeWindow) {
+  const dialog = byId<HTMLDialogElement>("updates-dialog");
+  const token = input("updates-token");
+  const apply = button("apply-update");
+  const close = button("close-updates");
+  let version: string | null = null;
+  function resetUpdate(): void {
+    version = null;
+    text("updates-status", "");
+    apply.textContent = "Check for updates";
+  }
+  show("open-updates", true);
+  button("open-updates").onclick = () => dialog.showModal();
+  close.onclick = () => dialog.close();
+  dialog.oncancel = event => {
+    if (close.disabled) event.preventDefault();
+  };
+  dialog.onclose = () => { token.value = ""; resetUpdate(); };
+  token.oninput = resetUpdate;
+  byId<HTMLFormElement>("updates-form").onsubmit = async event => {
+    event.preventDefault();
+    const candidate = version;
+    apply.disabled = close.disabled = token.disabled = true;
+    try {
+      if (candidate) {
+        if (activeRemote) throw new Error("Disconnect from the remote PC before installing the update.");
+        text("updates-status", `Downloading and verifying Rill ${candidate}…`);
+        await invoke("install_app_update", { token: token.value, version: candidate });
+        token.value = "";
+        text("updates-status", "Follow the Windows installer to finish updating.");
+      } else {
+        text("updates-status", "Checking GitHub…");
+        version = await invoke<string | null>("check_app_update", { token: token.value });
+        text("updates-status", version ? `Rill ${version} is available.` : "Rill is up to date.");
+        if (!version) token.value = "";
+      }
+    } catch (error) {
+      version = null;
+      text("updates-status", asError(error));
+    } finally {
+      apply.textContent = version ? `Install Rill ${version}` : "Check for updates";
+      apply.disabled = close.disabled = token.disabled = false;
+    }
+  };
+}
+
 function updateDeviceList(): void {
   show("devices-empty", peers.length === 0);
   const storageNotice = deviceStore.temporary
@@ -537,7 +583,6 @@ function point(event: MouseEvent) {
   };
 }
 const pointerButtonMasks = [1, 4, 2];
-let lastMove = 0;
 surface.onpointermove = event => {
   if (pinRequested || !waiting.hidden) return;
   // Changes to overlapping buttons arrive as pointermove events.
@@ -546,9 +591,7 @@ surface.onpointermove = event => {
     session?.input({ event: "button", ...point(event), button: event.button, down: (event.buttons & mask) !== 0 });
     return;
   }
-  if (performance.now() - lastMove < 40) return;
-  lastMove = performance.now();
-  session?.input({ event: "move", ...point(event) }, true);
+  session?.movePointer(point(event));
 };
 surface.onpointerdown = event => {
   event.preventDefault();

@@ -109,6 +109,7 @@ internal fun Devices(model: ViewerModel) {
                     Button(onClick = { pairingScreen = true }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                         Text("Add a device")
                     }
+                    AppUpdates()
                 }
             }
         }

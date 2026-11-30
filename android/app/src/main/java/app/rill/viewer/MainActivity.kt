@@ -153,8 +153,8 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         private set
     var pairing by mutableStateOf(false)
         private set
-    var warning by mutableStateOf("")
-        private set
+    val connectionFeedback = ConnectionFeedback(viewModelScope)
+    private var freshFrame = false
     var picture by mutableStateOf<Picture?>(null)
         private set
     var displayCatalog by mutableStateOf<DisplayCatalog?>(null)
@@ -178,7 +178,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
     private var session: Session? = null
     internal val remoteInput = RemoteInput(
         scope = viewModelScope,
-        ready = { host?.canControl == true && path != null && warning.isEmpty() && (picture?.inputRevision ?: 0) != 0 },
+        ready = { host?.canControl == true && path != null && freshFrame && (picture?.inputRevision ?: 0) != 0 },
         picture = { picture },
         send = { event, fields -> session?.input(event, fields) == true },
         sendMove = { fields, dragging -> session?.input("move", fields, orderedMove = dragging) == true },
@@ -220,7 +220,8 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         disconnect()
         val rtc = engine ?: RtcEngine(app).also { engine = it }
         host = remote
-        warning = "Connecting… Looking for the PC."
+        remoteInput.changeTouchpad(remote.canControl)
+        connectionFeedback.connecting()
         session = Session(app, viewModelScope, rtc, remote, this)
     }
 
@@ -237,7 +238,8 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         bitmap = null
         clearDetail()
         path = null
-        warning = ""
+        connectionFeedback.clear()
+        freshFrame = false
         showBitmap = false
         lastFrame = 0
         displayReady = false
@@ -256,13 +258,11 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
     fun videoDisplayed(source: VideoTrack?) {
         if (source !== track || !displayReady || picture?.mode != "video" || path == null) return
         lastFrame = SystemClock.elapsedRealtime()
-        hasPicture = true
-        session?.pictureDisplayed()
-        if (warning.isNotEmpty() || showBitmap) {
-            if (showBitmap) clearDetail()
+        if (showBitmap) {
+            clearDetail()
             showBitmap = false
-            warning = ""
         }
+        pictureDisplayed()
     }
 
     override fun route(route: Route?) {
@@ -270,15 +270,9 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         path = route
         lastFrame = 0
         displayReady = false
-        warning = when {
-            route != null -> pictureWarning()
-            hasPicture -> "Reconnecting… Showing the last image."
-            else -> "Reconnecting… Trying to reach the PC again."
-        }
+        freshFrame = false
+        connectionFeedback.waiting(if (route == null) ConnectionWait.Route else ConnectionWait.Image, hasPicture)
     }
-
-    private fun pictureWarning() = if (hasPicture) "Waiting for a fresh image… Showing the last image."
-        else "Waiting for the first image… Connected to the PC."
 
     override fun track(track: VideoTrack?) { this.track = track }
     override fun textResult(serial: Int, applied: Boolean) = remoteInput.keyboard.textResult(serial, applied)
@@ -296,23 +290,33 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         if (sourceChanged || previous != null && (picture.sourceWidth != previous.sourceWidth || picture.sourceHeight != previous.sourceHeight)) {
             clearDetail()
         }
-        val waiting = if (picture.generation != previous?.generation || picture.mode != previous?.mode) {
-            lastFrame = 0
-            !picture.holdVideo && warning.isEmpty()
+        val streamChanged = picture.generation != previous?.generation || picture.mode != previous?.mode
+        val needsImage = sourceChanged || if (streamChanged) {
+            !picture.holdVideo
         } else {
-            picture.mode == "video" && frameAge() > 3200 && warning.isEmpty()
+            picture.mode == "video" && frameAge() > 3200
         }
-        if (inputChanged || waiting) remoteInput.release()
-        if (waiting || sourceChanged && warning.isNotEmpty()) warning = pictureWarning()
+        if (streamChanged) lastFrame = 0
+        if (inputChanged || needsImage && freshFrame) remoteInput.release()
+        if (needsImage && (freshFrame || sourceChanged)) {
+            freshFrame = false
+            connectionFeedback.waiting(ConnectionWait.Image, hasPicture)
+        }
         this.picture = picture
         displayReady = true
     }
     override fun patch(bitmap: Bitmap) {
         this.bitmap = bitmap
         showBitmap = true
-        hasPicture = true
-        warning = ""
         lastFrame = SystemClock.elapsedRealtime()
+        pictureDisplayed()
+    }
+    private fun pictureDisplayed() {
+        hasPicture = true
+        if (!freshFrame) {
+            freshFrame = true
+            connectionFeedback.clear()
+        }
         session?.pictureDisplayed()
     }
     override fun detail(tile: DetailTile) {
@@ -322,18 +326,12 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
     override fun readingStrip(tile: DetailTile?) { readingStrip = tile }
     override fun clearDetail() { detailTiles.clear(); readingStrip = null }
     override fun removeDetail(key: Int) { detailTiles.remove(key) }
-    override fun warning(message: String) {
-        remoteInput.release()
+    override fun waiting(reason: ConnectionWait) {
+        if (freshFrame) remoteInput.release()
+        freshFrame = false
         displayReady = false
         lastFrame = 0
-        warning = when {
-            path == null -> {
-                val stale = if (hasPicture) " Showing the last image." else ""
-                "$message$stale Check that Rill is sharing on the PC and both devices are online."
-            }
-            hasPicture -> "$message Showing the last image."
-            else -> "$message Check that the PC has an active display."
-        }
+        connectionFeedback.waiting(reason, hasPicture)
     }
     internal fun requestStats(visible: Boolean) {
         statsRequested = visible
@@ -448,6 +446,16 @@ private fun Viewer(model: ViewerModel) {
                 requestedZoom = next
             }
         }
+        val inset = with(density) { 24.dp.toPx() }
+        val movePointer = rememberUpdatedState<(Offset) -> Unit> { delta ->
+            input.move(camera.sourceDelta(delta, zoom))?.let { pointer ->
+                center = camera.followPointer(center, pointer, zoom, fillMode, inset)
+            }
+        }
+        val pinch = rememberUpdatedState<(TouchpadAction.Zoom) -> Unit> { action ->
+            transform(action.at, action.pan, action.factor)
+        }
+        val settlePinch = rememberUpdatedState<() -> Unit> { model.focus(viewport.value, settled = true) }
         LaunchedEffect(display) {
             if (display != null && display != cameraDisplay) {
                 reset(false)
@@ -468,10 +476,11 @@ private fun Viewer(model: ViewerModel) {
             Box(Modifier.size(with(density) { camera.width.toDp() }, with(density) { camera.height.toDp() })
                 .graphicsLayer {
                     val focus = camera.centerAt(center, zoom, fillMode)
+                    val translation = camera.screenDelta(Offset(.5f, .5f) - focus, zoom)
                     scaleX = zoom
                     scaleY = zoom
-                    translationX = (.5f - focus.x) * camera.width * zoom
-                    translationY = (.5f - focus.y) * camera.height * zoom
+                    translationX = translation.x
+                    translationY = translation.y
                 }) {
                 val egl = model.eglContext
                 if (egl != null) Video(model, egl, Modifier.fillMaxSize())
@@ -543,8 +552,9 @@ private fun Viewer(model: ViewerModel) {
                     }
                 }
             }
-            if (model.remoteInput.touchpad) Box(Modifier.matchParentSize().remoteTouchpad(model.remoteInput, camera))
-            else Box(Modifier.matchParentSize()
+            if (model.host?.canControl == true && input.touchpad) {
+                Box(Modifier.matchParentSize().remoteTouchpad(input, camera, movePointer, pinch, settlePinch))
+            } else Box(Modifier.matchParentSize()
                 .pointerInput(camera, picture?.display, picture?.inputRevision) {
                     detectTapGestures(onTap = { toolsOpen = !toolsOpen }, onDoubleTap = { point ->
                         if (zoom > 1f) reset(false) else transform(point, Offset.Zero, 2f)
@@ -555,12 +565,14 @@ private fun Viewer(model: ViewerModel) {
                     detectViewerTransform(::transform) { model.focus(viewport.value, settled = true) }
                 })
             PanIndicators(viewport, Modifier.matchParentSize())
-            if (model.warning.isNotEmpty()) Surface(
-                modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(12.dp),
-                color = Color(0xff202527), contentColor = Color.White, shape = RoundedCornerShape(12.dp),
-            ) {
-                Text(model.warning, Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                    .semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall)
+            model.connectionFeedback.message?.let { message ->
+                Surface(
+                    modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(12.dp),
+                    color = Color(0xff202527), contentColor = Color.White, shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text(message, Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
         if (input.keyboardOpen && model.host?.canControl == true) {

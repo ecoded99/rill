@@ -86,12 +86,31 @@ class TouchpadGestureTest {
         assertNull(sequence.frame(100, Finger(1, 0f, 90f, false)))
     }
 
-    @Test fun symmetricAndMovingPinchesProduceNeitherScrollNorClick() {
+    @Test fun symmetricAndMovingPinchesZoomWithoutScrollingOrClicking() {
         for (pan in listOf(0f, 40f)) {
             val sequence = Sequence()
             assertNull(sequence.frame(20, Finger(1, 0f), Finger(2, 50f)))
-            assertNull(sequence.frame(40, Finger(1, -24f, pan), Finger(2, 74f, pan)))
-            assertNull(sequence.frame(60, Finger(1, -24f, pan, false), Finger(2, 74f, pan, false)))
+            assertEquals(TouchpadAction.Zoom(Offset(25f, 0f), Offset(0f, pan), 1.96f),
+                sequence.frame(40, Finger(1, -24f, pan), Finger(2, 74f, pan)))
+            assertEquals(TouchpadAction.Zoom(Offset(25f, pan), Offset(0f, 20f), 1f),
+                sequence.frame(60, Finger(1, -24f, pan + 20f), Finger(2, 74f, pan + 20f)))
+            assertNull(sequence.frame(80, Finger(1, -24f, pan + 20f), Finger(2, 74f, pan + 20f, false)))
+            assertNull(sequence.frame(100, Finger(1, -24f, pan + 20f, false)))
         }
+    }
+
+    @Test fun smallParallelMotionCanSettleIntoPinchBeforeTheFirstScrollTick() {
+        val sequence = Sequence()
+        assertNull(sequence.frame(20, Finger(1, 0f), Finger(2, 50f)))
+        assertNull(sequence.frame(40, Finger(1, 0f, 18f), Finger(2, 50f, 18f)))
+        assertEquals(TouchpadAction.Zoom(Offset(25f, 0f), Offset(0f, 30f), 2f),
+            sequence.frame(60, Finger(1, -25f, 30f), Finger(2, 75f, 30f)))
+    }
+
+    @Test fun pureTwistNeverClicksOrZooms() {
+        val sequence = Sequence()
+        assertNull(sequence.frame(20, Finger(1, 0f), Finger(2, 50f)))
+        assertNull(sequence.frame(40, Finger(1, 25f, -25f), Finger(2, 25f, 25f)))
+        assertNull(sequence.frame(60, Finger(1, 25f, -25f, false), Finger(2, 25f, 25f, false)))
     }
 }

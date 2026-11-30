@@ -39,6 +39,9 @@ export class RemoteSession {
   private closed = false;
   private focus = { x: 0.5, y: 0.5, pinned: false };
   private inputSerial = 0;
+  private lastPointerMove = -Infinity;
+  private pointerMoveTimer: number | undefined;
+  private pendingPointerMove: { x: number; y: number } | undefined;
   private revision = 0;
   private displayCatalog: DisplayCatalog | null = null;
   private sentVideoViewport: [number, number] | null = null;
@@ -61,14 +64,43 @@ export class RemoteSession {
     this.closed = true;
     this.statsSampler = null;
     clearInterval(this.timer);
+    this.clearPointerMove();
     this.active?.send("control", { type: "deactivate" });
     for (const path of this.paths) path.close();
     this.active = null;
   }
 
-  input(event: object, coalesce = false): void {
+  input(event: object): void {
+    this.clearPointerMove();
+    this.sendInput("control", event);
+  }
+
+  movePointer(point: { x: number; y: number }): void {
     if (this.host.role !== "control" || !this.active?.viable || !this.revision) return;
-    this.active.send(coalesce ? "fast" : "control", {
+    this.pendingPointerMove = point;
+    if (this.pointerMoveTimer !== undefined) return;
+    const delay = this.lastPointerMove + 40 - performance.now();
+    if (delay <= 0) this.flushPointerMove();
+    else this.pointerMoveTimer = window.setTimeout(() => this.flushPointerMove(), delay);
+  }
+
+  private flushPointerMove(): void {
+    const point = this.pendingPointerMove;
+    this.clearPointerMove();
+    if (!point) return;
+    this.lastPointerMove = performance.now();
+    this.sendInput("fast", { event: "move", ...point });
+  }
+
+  private clearPointerMove(): void {
+    window.clearTimeout(this.pointerMoveTimer);
+    this.pointerMoveTimer = undefined;
+    this.pendingPointerMove = undefined;
+  }
+
+  private sendInput(channel: "control" | "fast", event: object): void {
+    if (this.host.role !== "control" || !this.active?.viable || !this.revision) return;
+    this.active.send(channel, {
       type: "input", revision: this.revision, serial: ++this.inputSerial, ...event,
     });
   }
@@ -153,6 +185,7 @@ export class RemoteSession {
         this.displayCatalog = value as DisplayCatalog;
         this.events.displays(this.displayCatalog);
       } else if (path === this.active && value.type === "status") {
+        if (this.revision !== value.revision) this.clearPointerMove();
         this.revision = value.revision;
         this.setStreamMode(value.mode, value.generation);
         this.events.status(value as Status);
@@ -161,6 +194,7 @@ export class RemoteSession {
       } else if (path === this.active && value.type === "cursor") {
         this.events.cursor(value.generation, value.cursor);
       } else if (path === this.active && value.type === "waiting") {
+        this.clearPointerMove();
         this.revision = 0;
         this.recoveryDeadline = null;
         this.setStreamMode(null, null);
@@ -195,7 +229,7 @@ export class RemoteSession {
   }
 
   private reportVideoViewport(): void {
-    if (this.host.role !== "view" || !this.active?.viable) return;
+    if (!this.active?.viable) return;
     const size = this.events.videoViewport();
     if (!size || (size[0] === this.sentVideoViewport?.[0] && size[1] === this.sentVideoViewport?.[1])) return;
     if (this.active.send("control", { type: "video_viewport", size })) this.sentVideoViewport = size;
@@ -223,6 +257,7 @@ export class RemoteSession {
   }
 
   private switch(path: Path | null): void {
+    this.clearPointerMove();
     // The host expires an unreachable lease. A queued deactivation can delay activation on recovery.
     if (this.active?.viable) this.active.send("control", { type: "deactivate" });
     this.active = path;

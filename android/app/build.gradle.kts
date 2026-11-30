@@ -12,11 +12,21 @@ android {
         applicationId = "app.rill.viewer"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.2.1"
     }
 
-    buildFeatures { compose = true }
+    val releaseKeystore = providers.environmentVariable("RILL_ANDROID_KEYSTORE")
+    if (releaseKeystore.isPresent) {
+        signingConfigs.create("githubRelease") {
+            storeFile = file(releaseKeystore.get())
+            storePassword = providers.environmentVariable("RILL_ANDROID_STORE_PASSWORD").get()
+            keyAlias = providers.environmentVariable("RILL_ANDROID_KEY_ALIAS").get()
+            keyPassword = providers.environmentVariable("RILL_ANDROID_KEY_PASSWORD").get()
+        }
+        buildTypes.getByName("release").signingConfig = signingConfigs.getByName("githubRelease")
+    }
+    buildFeatures { compose = true; buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

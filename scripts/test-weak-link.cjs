@@ -11,10 +11,13 @@ const workspace = resolve(__dirname, "..");
 const { chromium } = require(require.resolve("playwright", { paths: [join(workspace, "desktop")] }));
 
 const suite = process.argv[2] ?? "network";
-if (!["network", "freshness", "permissions", "startup", "startup-control", "multi-monitor", "multi-monitor-view"].includes(suite)) {
-  throw Error("Choose network, freshness, permissions, startup, startup-control, multi-monitor, or multi-monitor-view.");
+if (!["network", "freshness", "permissions", "startup", "startup-control", "startup-touchpad", "multi-monitor", "multi-monitor-view"].includes(suite)) {
+  throw Error("Choose network, freshness, permissions, startup, startup-control, startup-touchpad, multi-monitor, or multi-monitor-view.");
 }
-const startup = suite === "startup" || suite === "startup-control";
+const touchpad = suite === "startup-touchpad";
+const wideDesktop = suite === "startup-control";
+const startup = suite === "startup" || wideDesktop || touchpad;
+const fixtureWidth = wideDesktop ? 2560 : 1920;
 const direct = suite !== "network" && !startup;
 const monitors = suite === "multi-monitor" || suite === "multi-monitor-view";
 const viewOnly = suite === "permissions" || suite === "multi-monitor-view";
@@ -202,10 +205,10 @@ async function benchmarkLink(page) {
   }
 }
 
-function stripeFixture() {
+function stripeFixture(width) {
   const canvas = document.createElement("canvas");
-  canvas.width = 1920;
-  canvas.height = 1080;
+  canvas.width = width;
+  canvas.height = width * 9 / 16;
   const context = canvas.getContext("2d");
   context.fillStyle = "#222";
   context.fillRect(0, 0, canvas.width, canvas.height);
@@ -214,11 +217,11 @@ function stripeFixture() {
   return canvas.toDataURL("image/webp", 1);
 }
 
-function recordFirstPicture() {
+function recordFirstPicture(sourceWidth) {
   const waiting = document.getElementById("waiting");
   const patches = document.getElementById("patch-canvas");
   const video = document.getElementById("remote-video");
-  const observer = new MutationObserver(() => {
+  window.rillLabReadPicture = () => {
     if (!window.rillLabActivatedAt || !waiting.hidden || document.getElementById("surface").hidden) return;
     const isPatch = !patches.hidden;
     const source = isPatch ? patches : video;
@@ -226,15 +229,20 @@ function recordFirstPicture() {
     const height = isPatch ? patches.height : video.videoHeight;
     if (!width || !height) return;
     const canvas = document.createElement("canvas");
-    canvas.width = 1920;
+    canvas.width = sourceWidth;
     canvas.height = 1;
     const context = canvas.getContext("2d");
-    context.drawImage(source, 0, Math.floor(height / 2), width, 1, 0, 0, 1920, 1);
-    const pixels = context.getImageData(0, 0, 1920, 1).data;
+    context.drawImage(source, 0, Math.floor(height / 2), width, 1, 0, 0, sourceWidth, 1);
+    const pixels = context.getImageData(0, 0, sourceWidth, 1).data;
     let contrast = 0;
-    for (let x = 64; x < 1856; x += 8) contrast += pixels[(x + 1) * 4] - pixels[(x + 5) * 4];
-    window.rillLabFirstPicture = { mode: isPatch ? "patches" : "video", width, height,
-      contrast: Math.round(contrast / 224), ms: Math.round(performance.now() - window.rillLabActivatedAt) };
+    for (let x = 64; x < sourceWidth - 64; x += 8) contrast += pixels[(x + 1) * 4] - pixels[(x + 5) * 4];
+    return { mode: isPatch ? "patches" : "video", width, height,
+      contrast: Math.round(contrast / ((sourceWidth - 128) / 8)), ms: Math.round(performance.now() - window.rillLabActivatedAt) };
+  };
+  const observer = new MutationObserver(() => {
+    const first = window.rillLabReadPicture();
+    if (!first) return;
+    window.rillLabFirstPicture = first;
     observer.disconnect();
   });
   observer.observe(waiting, { attributes: true, attributeFilter: ["hidden"] });
@@ -276,6 +284,30 @@ async function monitorCases(page, topology) {
     console.log("View-only display selection denied by host");
     return;
   }
+
+  await page.evaluate(() => {
+    const fast = window.rillLabChannels.fast;
+    const send = fast.send.bind(fast);
+    const moves = [];
+    window.rillLabMouseMoves = moves;
+    fast.send = data => {
+      const packet = JSON.parse(data);
+      if (packet.type === "input" && packet.event === "move") moves.push(packet.x);
+      send(data);
+    };
+    const surface = document.getElementById("surface");
+    const rect = surface.getBoundingClientRect();
+    for (const x of [.25, .5, .75]) {
+      surface.dispatchEvent(new PointerEvent("pointermove", {
+        pointerType: "mouse", button: -1,
+        clientX: rect.left + rect.width * x, clientY: rect.top + rect.height / 2,
+      }));
+    }
+  });
+  await page.waitForFunction(() => window.rillLabMouseMoves.some(x => Math.abs(x - .75) < .01),
+    undefined, { timeout: 2000 });
+  const moves = await page.evaluate(() => window.rillLabMouseMoves);
+  assert.equal(moves.length, 2, "a short burst of moves should send the first and last positions");
   await rawSelect("fast", "all");
   await rawSelect("control", "missing");
 
@@ -363,8 +395,8 @@ async function main() {
       headless: true,
       args: ["--disable-features=WebRtcHideLocalIpsWithMdns"],
     });
-    const page = await browser.newPage(suite === "startup"
-      ? { viewport: { width: 2048, height: 1220 } }
+    const page = await browser.newPage(startup
+      ? { viewport: wideDesktop ? { width: 3000, height: 1750 } : { width: 2048, height: 1220 } }
       : undefined);
     const requestFailures = [];
     page.on("console", message => {
@@ -379,7 +411,7 @@ async function main() {
         requestFailures.push({ method: response.request().method(), status: response.status() });
       }
     });
-    const fixture = startup ? await page.evaluate(stripeFixture) : undefined;
+    const fixture = startup ? await page.evaluate(stripeFixture, fixtureWidth) : undefined;
     local = startHost(exe, viewOnly || suite === "startup" ? "--view-invite" : "--control-invite",
       direct ? ["--cap-kbps", "128"] : [], fixture);
     const invitation = await local.code;
@@ -390,7 +422,7 @@ async function main() {
       });
     }
     const freshness = suite === "freshness";
-    await page.addInitScript(({ ip, hostPort, viewerPort, direct, startup, monitors, freshness }) => {
+    await page.addInitScript(({ ip, hostPort, viewerPort, direct, startup, monitors, freshness, touchpad }) => {
       const Rtc = window.RTCPeerConnection;
       window.rillLabPeers = [];
       window.rillLabChannels = {};
@@ -437,8 +469,18 @@ async function main() {
             if (startup && channel.label === "control") {
               const send = channel.send.bind(channel);
               channel.send = data => {
-                if (typeof data === "string" && JSON.parse(data).type === "activate") {
+                const packet = JSON.parse(data);
+                if (touchpad && (packet.type === "video_viewport" || packet.type === "focus")) return;
+                if (packet.type === "activate") {
                   window.rillLabActivatedAt = performance.now();
+                  if (touchpad) {
+                    send(JSON.stringify({ ...packet, fit_handoff: true }));
+                    send(JSON.stringify({ type: "focus", x: .5, y: .5, pinned: false, detail: {
+                      id: 1, zoomed: false, retain: true, cache: true, pipeline: true, progressive: true,
+                      render_size: [1280, 720], left: 0, top: 0, right: 1, bottom: 1,
+                    } }));
+                    return;
+                  }
                 }
                 send(data);
               };
@@ -454,9 +496,9 @@ async function main() {
           return { type: description.type, sdp: rewrite(description.sdp, "viewer") };
         }
       };
-    }, { ip: address, hostPort: toHost?.address().port, viewerPort: toViewer?.address().port, direct, startup, monitors, freshness });
+    }, { ip: address, hostPort: toHost?.address().port, viewerPort: toViewer?.address().port, direct, startup, monitors, freshness, touchpad });
     await page.goto(webOrigin);
-    if (startup) await page.evaluate(recordFirstPicture);
+    if (startup) await page.evaluate(recordFirstPicture, fixtureWidth);
     if (freshness) {
       await page.evaluate(() => {
         const status = document.getElementById("remote-status");
@@ -505,9 +547,22 @@ async function main() {
       await page.waitForFunction(() => window.rillLabFirstPicture, undefined, { timeout: 5000 });
       const first = await page.evaluate(() => window.rillLabFirstPicture);
       console.log(JSON.stringify({ first, role: suite === "startup" ? "view" : "control" }));
-      const minimum = suite === "startup" ? 1500 : 960;
+      const minimum = wideDesktop ? 2500 : touchpad ? 1280 : 1500;
       if (first.mode !== "video" || first.width < minimum || first.contrast < 30 || first.ms > 1500) {
         throw Error("The first visible frame missed the fast-link quality target");
+      }
+      if (touchpad) {
+        assert.equal(first.width, 1280, "touchpad video must use the requested render size");
+        await page.waitForFunction(() => window.rillLabStatus?.hold_video && window.rillLabStatus.compact_focus,
+          undefined, { timeout: 10_000 });
+        console.log("Full-control touchpad session uses the physical viewport and stages sharp detail");
+        return;
+      }
+      if (wideDesktop) {
+        await pause(2200);
+        const settled = await page.evaluate(() => window.rillLabReadPicture());
+        assert.ok(settled?.width >= minimum && settled.contrast > 100, "the settled 1440p image lost sharpness");
+        console.log(JSON.stringify({ settled }));
       }
       const changedAt = performance.now();
       Object.assign(shape, { bps: 128_000, delay: 150, loss: 0.02 });

@@ -18,9 +18,9 @@ On supported Windows displays, Desktop Duplication supplies move and dirty recta
 2. Choose **Full control** or **Android viewer** to create a five-minute pairing invitation. Paste the code into Rill or scan its QR code in the Android app.
 3. Choose the paired PC to connect again. **Revoke** ends that device's access. **Stop sharing** ends all sessions and turns off sharing at the next boot.
 
-On Android, tap a paired PC to open its desktop. A single bar sits below the desktop in portrait and above it in landscape. Tap the desktop to hide or bring back the bar. **Fit** shows the whole desktop. **Fill** covers the available space and lets you pan to the rest. Pinch to zoom, drag to pan, or double-tap a spot to zoom in and double-tap again to return to Fit. The **⋯** menu contains connection details, **Disconnect**, and any zoom or sizing controls that do not fit in a narrow window.
+On Android, tap a paired PC to open its desktop. A single bar sits below the desktop in portrait and above it in landscape. **Fit** shows the whole desktop. **Fill** covers the available space. In viewing mode, swipe to pan, pinch to zoom, or double-tap to zoom in or return to Fit. Tap the image to hide or show the bar. The **⋯** menu contains connection details, **Disconnect**, and any zoom or sizing controls that do not fit in a narrow window.
 
-With a full-control grant, choose **Use as touchpad** in **⋯**. Slide one finger to move the pointer, tap to click, or tap with two fingers to right-click. Slide two fingers to scroll. Hold briefly before moving one finger to drag, or use **Hold left button** and **Drop**. Press Android Back to reopen hidden controls in touchpad mode. Tap **Show keyboard** in the viewer toolbar to type with your Android keyboard while the remote screen stays visible. Text goes to the focused Windows app as you type or paste. If Windows cannot confirm text, use **Copy unconfirmed text** to recover it. Hardware keys and shortcuts work with the keyboard open or in touchpad mode.
+Full-control sessions start in Touchpad mode. Swipe with one finger to move the pointer, tap to click, and tap with two fingers to right-click. Slide two fingers vertically to scroll, or pinch to zoom. The picture follows the pointer near a cropped edge. Hold briefly before moving one finger to drag, or use **Hold left button** and **Drop**. Choose **Switch to viewing** in **⋯** for one-finger panning. Press Android Back to reopen hidden controls in Touchpad mode. Tap **Show keyboard** in the viewer toolbar to type with your Android keyboard while the remote screen stays visible. Text goes to the focused Windows app as you type or paste. If Windows cannot confirm text, use **Copy unconfirmed text** to recover it. Hardware keys and shortcuts work with the keyboard open or in touchpad mode.
 
 The desktop viewer's display picker and Android's **Shared display** menu can switch between a single monitor and **All displays**. The active full-control device or the host can change the shared source. Viewing sessions follow that choice.
 
@@ -47,6 +47,14 @@ When both routes are available, the client starts with the first reachable one. 
 - Android uses JDK 17 and Android SDK 36. From `android`, set `ANDROID_HOME` or configure `sdk.dir` in `local.properties`, then run `.\gradlew.bat :app:assembleDebug`. The installable preview APK is in `app/build/outputs/apk/debug`.
 - `scripts/test-oneplus.py` uses the dedicated OnePlus and a synthetic host. It reuses one saved test identity per role across worktrees and accepts `--role control` for full-control fixtures. The runner refuses to use an unrelated open viewer.
 - Build the relay with the Compose command above, or use `cargo build --locked --release -p rill-relay`.
+
+## App updates
+
+Install [Rill v0.2.1](https://github.com/ecoded99/rill/releases/tag/v0.2.1) once to get in-app updates. Open **App updates** on the devices screen. Because this repository is private, create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) limited to `ecoded99/rill` with repository **Contents** set to **Read-only**. Paste it into the update dialog and check for an update. Rill keeps the token in the open dialog and clears it when you close the dialog.
+
+Windows verifies the updater signature before running the installer. Android checks the download against GitHub’s checksum, confirms the APK matches the installed app’s signing certificate, and opens Android’s installer for approval. Android may ask you to allow installs from Rill the first time.
+
+To publish another release, increment the desktop and workspace versions and increase Android’s `versionCode` along with its `versionName`. Build Windows with `TAURI_SIGNING_PRIVATE_KEY` pointing to the existing updater key and set its password if required. Set `RILL_ANDROID_KEYSTORE`, `RILL_ANDROID_STORE_PASSWORD`, `RILL_ANDROID_KEY_ALIAS`, and `RILL_ANDROID_KEY_PASSWORD` for the existing Android signing key and run `:app:assembleRelease`. Keep both private keys backed up outside the repository. Push the commit and its `vX.Y.Z` tag before running `scripts/publish-github-release.ps1 -Tag vX.Y.Z -NotesFile <file>`. The script uploads both binaries, the Windows signature and update manifest, and the checksums to a draft before making it the latest release.
 
 ## Verification
 

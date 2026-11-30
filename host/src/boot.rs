@@ -44,8 +44,8 @@ use windows_service::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-        WAIT_OBJECT_0,
+        CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
     },
     Security::{
         AdjustTokenPrivileges,
@@ -55,9 +55,10 @@ use windows_sys::Win32::{
         },
         DuplicateTokenEx, GetTokenInformation, IsWellKnownSid, LookupPrivilegeValueW,
         OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED,
-        SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_PRIVILEGES,
-        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES,
-        TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser, WELL_KNOWN_SID_TYPE,
+        SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser,
+        WELL_KNOWN_SID_TYPE,
         WinBuiltinAdministratorsSid, WinLocalServiceSid, WinLocalSystemSid,
     },
     Storage::FileSystem::{
@@ -65,6 +66,10 @@ use windows_sys::Win32::{
         PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
     },
     System::{
+        EventLog::{
+            DeregisterEventSource, EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE,
+            RegisterEventSourceW, ReportEventW,
+        },
         Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
@@ -76,8 +81,8 @@ use windows_sys::Win32::{
         },
         Threading::{
             CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
-            GetCurrentThreadId, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW,
-            TerminateProcess, WaitForSingleObject,
+            GetCurrentThreadId, GetExitCodeProcess, OpenProcessToken, PROCESS_INFORMATION,
+            STARTUPINFOW, TerminateProcess, WaitForSingleObject,
         },
     },
 };
@@ -92,6 +97,11 @@ const TRANSPORT_SID: &str = "S-1-5-80-3601825723-897998506-2004219396-3335432892
 
 fn service_acl() -> String {
     format!("D:P(A;;GA;;;SY)(A;;GA;;;{TRANSPORT_SID})")
+}
+
+fn helper_pipe_acl() -> String {
+    // The transport verifies the owner as well as relying on the service ACL.
+    format!("O:SY{}", service_acl())
 }
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
@@ -170,7 +180,8 @@ fn client(name: &str, owner: WELL_KNOWN_SID_TYPE) -> Result<File> {
         .read(true)
         .write(true)
         .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
-        .open(name)?;
+        .open(name)
+        .with_context(|| format!("open local pipe {name}"))?;
     unsafe {
         let mut sid: PSID = null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
@@ -188,7 +199,11 @@ fn client(name: &str, owner: WELL_KNOWN_SID_TYPE) -> Result<File> {
         if !descriptor.is_null() {
             LocalFree(descriptor);
         }
-        ensure!(authorized, "local service identity could not be verified");
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result as i32))
+                .context("read local pipe owner");
+        }
+        ensure!(authorized, "local pipe owner did not match the expected service identity");
     }
     Ok(file)
 }
@@ -585,20 +600,32 @@ impl Drop for OwnedHandle {
 
 fn broker(stop: Arc<AtomicBool>) -> Result<()> {
     let mut process: Option<(u32, OwnedHandle)> = None;
+    let mut last_problem = None;
     while !stop.load(Ordering::Acquire) {
         let console = unsafe { WTSGetActiveConsoleSessionId() };
         if process.as_ref().is_some_and(|(session, handle)| {
             *session != console || unsafe { WaitForSingleObject(handle.0, 0) == WAIT_OBJECT_0 }
         }) {
-            if let Some((_, old)) = process.take() {
+            if let Some((session, old)) = process.take() {
                 unsafe {
-                    TerminateProcess(old.0, 0);
+                    if session == console {
+                        let mut code = 0;
+                        let problem = if GetExitCodeProcess(old.0, &mut code) != 0 {
+                            format!("console helper exited with Windows status 0x{code:08X}")
+                        } else {
+                            format!("could not read console helper exit status: {}", io::Error::last_os_error())
+                        };
+                        report_broker_problem(console, problem, &mut last_problem);
+                    } else {
+                        TerminateProcess(old.0, 0);
+                    }
                 }
             }
         }
         if console != u32::MAX && process.is_none() {
-            if let Ok(handle) = launch_console(console) {
-                process = Some((console, handle));
+            match launch_console(console) {
+                Ok(handle) => process = Some((console, handle)),
+                Err(error) => report_broker_problem(console, format!("{error:#}"), &mut last_problem),
             }
         }
         thread::sleep(Duration::from_millis(800));
@@ -611,11 +638,45 @@ fn broker(stop: Arc<AtomicBool>) -> Result<()> {
     Ok(())
 }
 
-fn launch_console(session: u32) -> Result<OwnedHandle> {
-    let executable = std::env::current_exe()?;
-    let path = wide(executable.as_os_str());
-    let mut arguments = wide(format!("\"{}\" --console-helper", executable.display()));
-    let mut desktop = wide(r"WinSta0\Default");
+fn report_broker_problem(session: u32, problem: String, last: &mut Option<(u32, String)>) {
+    if last.as_ref().is_some_and(|(previous_session, previous)| {
+        *previous_session == session && *previous == problem
+    }) {
+        return;
+    }
+    let message = wide(format!("Rill console session {session}: {problem}"));
+    *last = Some((session, problem));
+    report_local_event(BROKER, EVENTLOG_WARNING_TYPE, &message);
+}
+
+fn report_local_event(source: &str, level: u16, message: &[u16]) {
+    unsafe {
+        let source = RegisterEventSourceW(null(), wide(source).as_ptr());
+        if !source.is_null() {
+            ReportEventW(
+                source,
+                level,
+                0,
+                1,
+                null_mut(),
+                1,
+                0,
+                &message.as_ptr(),
+                null(),
+            );
+            DeregisterEventSource(source);
+        }
+    }
+}
+
+fn record_capture_state(last: &mut Option<String>, level: u16, state: String) {
+    if last.as_ref() != Some(&state) {
+        report_local_event(TRANSPORT, level, &wide(format!("Rill capture IPC: {state}")));
+        *last = Some(state);
+    }
+}
+
+fn console_token(session: u32) -> Result<OwnedHandle> {
     unsafe {
         let mut handle = null_mut();
         if OpenProcessToken(
@@ -624,10 +685,10 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
             &mut handle,
         ) == 0
         {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("open the broker process token");
         }
         let owner = OwnedHandle(handle);
-        if !token_is_system(owner.0)? {
+        if !token_is_system(owner.0).context("check the broker token identity")? {
             anyhow::bail!("console broker requires the installed system service");
         }
         let mut privilege = TOKEN_PRIVILEGES {
@@ -640,14 +701,23 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
             &mut privilege.Privileges[0].Luid,
         ) == 0
         {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("locate SeTcbPrivilege");
         }
         privilege.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
         if AdjustTokenPrivileges(owner.0, 0, &privilege, 0, null_mut(), null_mut()) == 0 {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("enable SeTcbPrivilege");
+        }
+        if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+            return Err(io::Error::from_raw_os_error(ERROR_NOT_ALL_ASSIGNED as i32))
+                .context("the broker token does not hold SeTcbPrivilege");
         }
         let mut primary = null_mut();
-        let rights = TOKEN_ADJUST_SESSIONID | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_DUPLICATE;
+        // The session update checks both adjustment rights on the duplicate.
+        let rights = TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID
+            | TOKEN_ASSIGN_PRIMARY
+            | TOKEN_QUERY
+            | TOKEN_DUPLICATE;
         if DuplicateTokenEx(
             owner.0,
             rights,
@@ -657,7 +727,7 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
             &mut primary,
         ) == 0
         {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("duplicate the console helper token");
         }
         let primary = OwnedHandle(primary);
         if SetTokenInformation(
@@ -667,8 +737,19 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
             size_of::<u32>() as u32,
         ) == 0
         {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("assign the token to the console session");
         }
+        Ok(primary)
+    }
+}
+
+fn launch_console(session: u32) -> Result<OwnedHandle> {
+    let executable = std::env::current_exe().context("locate the installed broker executable")?;
+    let path = wide(executable.as_os_str());
+    let mut arguments = wide(format!("\"{}\" --console-helper", executable.display()));
+    let mut desktop = wide(r"WinSta0\Default");
+    let primary = console_token(session)?;
+    unsafe {
         let mut startup = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
             lpDesktop: desktop.as_mut_ptr(),
@@ -689,10 +770,100 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
             &mut process,
         ) == 0
         {
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error()).context("launch the console helper");
         }
         CloseHandle(process.hThread);
         Ok(OwnedHandle(process.hProcess))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Security::{ACL, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner};
+
+    #[test]
+    fn helper_pipe_descriptor_sets_system_owner_without_changing_access() {
+        fn descriptor(sddl: &str) -> PSECURITY_DESCRIPTOR {
+            let mut descriptor = null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide(sddl).as_ptr(),
+                    1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            };
+            assert_ne!(ok, 0);
+            descriptor
+        }
+
+        unsafe fn dacl_bytes(descriptor: PSECURITY_DESCRIPTOR) -> Vec<u8> {
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut acl: *mut ACL = null_mut();
+            unsafe {
+                assert_ne!(
+                    GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted),
+                    0
+                );
+                assert_ne!(present, 0);
+                assert!(!acl.is_null());
+                std::slice::from_raw_parts(acl.cast(), usize::from((*acl).AclSize)).to_vec()
+            }
+        }
+
+        let base = descriptor(&service_acl());
+        let helper = descriptor(&helper_pipe_acl());
+        let mut owner = null_mut();
+        let mut defaulted = 0;
+        unsafe {
+            assert_ne!(GetSecurityDescriptorOwner(helper, &mut owner, &mut defaulted), 0);
+            assert!(!owner.is_null());
+            assert_ne!(IsWellKnownSid(owner, WinLocalSystemSid), 0);
+            assert_eq!(dacl_bytes(helper), dacl_bytes(base));
+            LocalFree(helper);
+            LocalFree(base);
+        }
+    }
+
+    #[test]
+    fn idle_capture_reply_includes_catalog_without_an_image() {
+        let screen = Screen::start(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while screen.displays.borrow().is_empty() {
+            assert!(Instant::now() < deadline, "synthetic catalog did not initialize");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (reply, frame) = display_reply(&screen, false, None);
+        assert!(!reply.displays.is_empty());
+        assert!(reply.requested.is_some());
+        assert!(reply.image.is_none() && frame.is_none());
+        assert_eq!(screen.viewers.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Windows LocalSystem process and an active console session"]
+    fn duplicated_broker_token_can_move_to_console_session() -> Result<()> {
+        let session = unsafe { WTSGetActiveConsoleSessionId() };
+        ensure!(session != 0 && session != u32::MAX, "no active console session");
+        let token = console_token(session)?;
+        let mut actual = u32::MAX;
+        let mut size = 0;
+        let ok = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenSessionId,
+                (&mut actual as *mut u32).cast(),
+                size_of::<u32>() as u32,
+                &mut size,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error()).context("read the duplicate token session");
+        }
+        assert_eq!(actual, session);
+        Ok(())
     }
 }
 
@@ -778,7 +949,7 @@ pub fn run_console_helper() -> Result<()> {
     let screen = Arc::new(Screen::start(false));
     let input_screen = screen.clone();
     thread::spawn(move || serve_input(input_screen));
-    let acl = service_acl();
+    let acl = helper_pipe_acl();
     loop {
         let mut pipe = match server(FRAMES, &acl) {
             Ok(pipe) => pipe,
@@ -803,37 +974,44 @@ fn serve_frames(pipe: &mut File, screen: &Screen) -> Result<()> {
         screen
             .viewers
             .store(usize::from(next.on), Ordering::Relaxed);
-        let frame = screen
-            .current()
-            .filter(|frame| next.on && frame.captured.elapsed().as_millis() < 500);
-        let reused = frame.as_ref().is_some_and(|f| {
-            f.damage
-                .as_ref()
-                .is_some_and(|d| next.known_image == Some((f.geometry, d.serial)))
-        });
-        write_message(
-            pipe,
-            &DisplayReply {
-                displays: screen.displays.borrow().clone(),
-                requested: Some(screen.selected.load(Ordering::Acquire)),
-                image: frame.as_ref().map(|frame| ImageInfo {
-                    reused,
-                    damage: frame.damage.clone(),
-                    display: frame.geometry,
-                    cursor: frame.cursor,
-                    activity: frame.activity,
-                    focused_window: frame.focused_window,
-                }),
-            },
-        )?;
-        if let Some(frame) = frame.filter(|_| !reused) {
+        let (reply, payload) = display_reply(screen, next.on, next.known_image);
+        write_message(pipe, &reply)?;
+        if let Some(frame) = payload {
             pipe.write_all(frame.pixels.as_raw())?;
         }
     }
 }
 
+fn display_reply(
+    screen: &Screen,
+    active: bool,
+    known_image: Option<(Geometry, u64)>,
+) -> (DisplayReply, Option<Arc<Frame>>) {
+    let frame = screen
+        .current()
+        .filter(|frame| active && frame.captured.elapsed().as_millis() < 500);
+    let reused = frame.as_ref().is_some_and(|f| {
+        f.damage
+            .as_ref()
+            .is_some_and(|d| known_image == Some((f.geometry, d.serial)))
+    });
+    let metadata = DisplayReply {
+        displays: screen.displays.borrow().clone(),
+        requested: Some(screen.selected.load(Ordering::Acquire)),
+        image: frame.as_ref().map(|frame| ImageInfo {
+            reused,
+            damage: frame.damage.clone(),
+            display: frame.geometry,
+            cursor: frame.cursor,
+            activity: frame.activity,
+            focused_window: frame.focused_window,
+        }),
+    };
+    (metadata, frame.filter(|_| !reused))
+}
+
 fn serve_input(screen: Arc<Screen>) {
-    let acl = service_acl();
+    let acl = helper_pipe_acl();
     loop {
         let mut pipe = match server(INPUT, &acl) {
             Ok(pipe) => pipe,
@@ -892,8 +1070,13 @@ pub(crate) fn receive_frames(
     viewers: Arc<AtomicUsize>,
     selected: Arc<AtomicU64>,
 ) {
+    let mut state = None;
     while !stop.load(Ordering::Acquire) {
-        if let Ok(mut pipe) = client(FRAMES, WinLocalSystemSid) {
+        let connection = client(FRAMES, WinLocalSystemSid);
+        if let Err(error) = &connection {
+            record_capture_state(&mut state, EVENTLOG_WARNING_TYPE, format!("{error:#}"));
+        }
+        if let Ok(mut pipe) = connection {
             let read = || -> Result<()> {
                 let mut previous: Option<Arc<Frame>> = None;
                 while !stop.load(Ordering::Acquire) {
@@ -908,8 +1091,20 @@ pub(crate) fn receive_frames(
                             on: active,
                             display: requested,
                         },
-                    )?;
-                    let data: DisplayReply = read_message(&mut pipe)?;
+                    )
+                    .context("send capture request")?;
+                    let data: DisplayReply =
+                        read_message(&mut pipe).context("read display catalog reply")?;
+                    if !active {
+                        let monitor_count =
+                            data.displays.iter().filter(|display| display.id != "all").count();
+                        let has_all = data.displays.iter().any(|display| display.id == "all");
+                        record_capture_state(
+                            &mut state,
+                            EVENTLOG_INFORMATION_TYPE,
+                            format!("authenticated idle reply: monitors={monitor_count}, all={has_all}"),
+                        );
+                    }
                     if let Some(fallback) = data.requested {
                         let _ = selected.compare_exchange(
                             requested,
@@ -965,7 +1160,9 @@ pub(crate) fn receive_frames(
                 Ok(())
             };
             let mut read = read;
-            let _ = read();
+            if let Err(error) = read() {
+                record_capture_state(&mut state, EVENTLOG_WARNING_TYPE, format!("{error:#}"));
+            }
         }
         frames.send_replace(None);
         crate::screen::publish_displays(&displays, Vec::new());

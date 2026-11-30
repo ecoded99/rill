@@ -8,6 +8,7 @@ internal sealed interface TouchpadAction {
     data class Move(val delta: Offset, val startDrag: Boolean = false) : TouchpadAction
     data class Scroll(val delta: Int) : TouchpadAction
     data class Click(val button: Int) : TouchpadAction
+    data class Zoom(val at: Offset, val pan: Offset, val factor: Float) : TouchpadAction
 }
 
 internal class TouchpadGesture(
@@ -16,7 +17,7 @@ internal class TouchpadGesture(
     private val holdMillis: Long,
     private val scrollStep: Float,
 ) {
-    private enum class Mode { Pending, Move, Scroll, Ignore }
+    private enum class Mode { Pending, Move, Scroll, Zoom, Ignore }
 
     private var mode = Mode.Pending
     private val origins = mutableMapOf(first.id to first.position)
@@ -81,17 +82,25 @@ internal class TouchpadGesture(
         }
 
         val travel = center - pairCenter
+        val distance = span.getDistance()
+        if (mode == Mode.Zoom) {
+            val previous = (b.previousPosition - a.previousPosition).getDistance()
+            val at = (a.previousPosition + b.previousPosition) / 2f
+            return zoom(at, center - at, previous, distance)
+        }
         if ((span - pairSpan).getDistance() / 2f > slop) {
-            // A pinch or twist can keep the centroid still, or move it while zooming.
+            val startDistance = pairSpan.getDistance()
+            if (mode == Mode.Pending && abs(distance - startDistance) / 2f > slop) {
+                mode = Mode.Zoom
+                return zoom(pairCenter, travel, startDistance, distance)
+            }
+            // A twist or a change of intent after scrolling cannot start a click or zoom.
             mode = Mode.Ignore
             return null
         }
         if (mode == Mode.Pending) {
-            if (travel.getDistance() <= slop) return null
-            if (abs(travel.x) >= abs(travel.y)) {
-                mode = Mode.Ignore
-                return null
-            }
+            // Keep a moving pinch eligible until a vertical swipe actually scrolls.
+            if (abs(travel.y) <= maxOf(slop, abs(travel.x)) || abs(travel.y) < scrollStep) return null
             mode = Mode.Scroll
             scroll = travel.y
         } else {
@@ -100,5 +109,11 @@ internal class TouchpadGesture(
         val steps = (scroll / scrollStep).toInt().coerceIn(-4, 4)
         scroll -= steps * scrollStep
         return if (steps == 0) null else TouchpadAction.Scroll(steps * 120)
+    }
+
+    private fun zoom(at: Offset, pan: Offset, previous: Float, distance: Float): TouchpadAction.Zoom? {
+        if (previous <= 0f || distance <= 0f) return null
+        val factor = distance / previous
+        return if (pan != Offset.Zero || factor != 1f) TouchpadAction.Zoom(at, pan, factor) else null
     }
 }

@@ -22,6 +22,7 @@
           <div id="devices" class="device-list"></div>
           <p id="devices-empty" class="muted">Your paired PCs appear here.</p>
           <p id="devices-storage" class="muted small" role="status" hidden></p>
+          <button id="open-updates" class="button compact" type="button" aria-haspopup="dialog" hidden>App updates</button>
         </aside>
         <section id="viewer" class="viewer" aria-label="Remote desktop">
           <header class="session-bar" id="session-bar" hidden>
@@ -128,6 +129,16 @@
         <label for="pair-code">Pairing code</label><textarea id="pair-code" rows="3" autocomplete="off" spellcheck="false" required></textarea>
         <p id="pair-error" class="error" role="alert"></p>
         <div class="dialog-actions"><button type="button" class="button" id="cancel-pair">Cancel</button><button class="button primary" id="confirm-pair">Pair device</button></div>
+      </form>
+    </dialog>
+    <dialog id="updates-dialog" aria-labelledby="updates-title">
+      <form id="updates-form">
+        <h2 id="updates-title">App updates</h2>
+        <p class="muted">For the private Rill repository, use a GitHub token with read access to Contents. Rill restarts when you install an update.</p>
+        <label for="updates-token">GitHub token</label>
+        <input id="updates-token" type="password" autocomplete="off" maxlength="512" />
+        <p id="updates-status" class="muted" role="status"></p>
+        <div class="dialog-actions"><button id="close-updates" type="button" class="button">Close</button><button id="apply-update" class="button primary">Check for updates</button></div>
       </form>
     </dialog>
     <script type="module" src="/src/app.ts"></script>
