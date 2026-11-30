@@ -48,6 +48,14 @@ When both routes are available, the client starts with the first reachable one. 
 - `scripts/test-oneplus.py` uses the dedicated OnePlus and a synthetic host. It reuses one saved test identity per role across worktrees and accepts `--role control` for full-control fixtures. The runner refuses to use an unrelated open viewer.
 - Build the relay with the Compose command above, or use `cargo build --locked --release -p rill-relay`.
 
+## App updates
+
+Install [Rill v0.2.1](https://github.com/ecoded99/rill/releases/tag/v0.2.1) once to get in-app updates. Open **App updates** on the devices screen. Because this repository is private, create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) limited to `ecoded99/rill` with repository **Contents** set to **Read-only**. Paste it into the update dialog and check for an update. Rill keeps the token in the open dialog and clears it when you close the dialog.
+
+Windows verifies the updater signature before running the installer. Android checks the download against GitHub’s checksum, confirms the APK matches the installed app’s signing certificate, and opens Android’s installer for approval. Android may ask you to allow installs from Rill the first time.
+
+To publish another release, increment the desktop and workspace versions and increase Android’s `versionCode` along with its `versionName`. Build Windows with `TAURI_SIGNING_PRIVATE_KEY` pointing to the existing updater key and set its password if required. Set `RILL_ANDROID_KEYSTORE`, `RILL_ANDROID_STORE_PASSWORD`, `RILL_ANDROID_KEY_ALIAS`, and `RILL_ANDROID_KEY_PASSWORD` for the existing Android signing key and run `:app:assembleRelease`. Keep both private keys backed up outside the repository. Push the commit and its `vX.Y.Z` tag before running `scripts/publish-github-release.ps1 -Tag vX.Y.Z -NotesFile <file>`. The script uploads both binaries, the Windows signature and update manifest, and the checksums to a draft before making it the latest release.
+
 ## Verification
 
 Run `cargo test --locked --release -p rill-protocol -p rill-host` for adaptation, routing, pairing, and revocation checks.

@@ -68,7 +68,11 @@ try {
     npm.cmd ci --no-audit --no-fund
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     $bundleStarted = [DateTime]::UtcNow
-    npm.cmd run tauri build -- --bundles nsis -- --locked
+    $bundleArgs = @('run', 'tauri', 'build', '--', '--bundles', 'nsis')
+    if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+        $bundleArgs += @('--config', (Join-Path $project 'desktop/src-tauri/tauri.updates.conf.json'))
+    }
+    npm.cmd @bundleArgs -- --locked
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     $setup = Get-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR "release/bundle/nsis/$($tauri.productName)_${desktopVersion}_x64-setup.exe")
     if ($setup.LastWriteTimeUtc -lt $bundleStarted) {
@@ -83,6 +87,11 @@ try {
     New-Item -ItemType Directory -Force -Path $out | Out-Null
     $installer = Join-Path $out 'Rill-Windows-x64-Setup.exe'
     Copy-Item -LiteralPath $setup.FullName -Destination $installer
+    if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+        $signature = Get-Item -LiteralPath "$($setup.FullName).sig"
+        if ($signature.LastWriteTimeUtc -lt $bundleStarted) { throw 'The installer signature was not rebuilt by this run.' }
+        Copy-Item -LiteralPath $signature.FullName -Destination "$installer.sig"
+    }
     Write-Output "Built Rill $desktopVersion for Windows x64."
     Get-FileHash -LiteralPath $installer, $stagedHost
 } finally {

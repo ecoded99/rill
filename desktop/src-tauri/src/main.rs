@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod updates;
+
 use rill_host::boot::{Management, manage as manage_service};
 use rill_host::{Host, HostConfig, HostStatus};
 use rill_protocol::{Call, Role, Route};
@@ -154,6 +156,7 @@ async fn service_call(command: Management) -> Result<Option<serde_json::Value>, 
 fn main() {
     let _ = tracing_subscriber::fmt().with_env_filter("warn").try_init();
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Running::default())
         .manage(
             reqwest::Client::builder()
@@ -204,7 +207,9 @@ fn main() {
             invite_device,
             select_display,
             revoke_device,
-            exchange_host
+            exchange_host,
+            updates::check_app_update,
+            updates::install_app_update
         ])
         .run(tauri::generate_context!())
         .expect("start Rill");

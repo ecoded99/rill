@@ -788,12 +788,17 @@ fn video_encoder_input_fits_both_rendered_axes_and_the_link_profile() {
     let desktop = Some([1771, 996]);
     let (limit, _, rate) = video_settings(Profile::Full, Role::View, desktop);
     assert_eq!((limit, rate), (1920, 4_000_000));
-    let video = to_video(&frame, limit, &[], None, desktop, &mut rgba);
+    let video = to_video(&frame, limit, &[], None, desktop.map(|size| (size, 1080)), &mut rgba);
     assert_eq!((video.buffer.width(), video.buffer.height()), (1770, 994));
-    let tall_window = to_video(&frame, limit, &[], None, Some([688, 1600]), &mut rgba);
+    let tall_window = to_video(&frame, limit, &[], None, Some(([688, 1600], 1080)), &mut rgba);
     assert_eq!((tall_window.buffer.width(), tall_window.buffer.height()), (1080, 606));
     assert_eq!(video_settings(Profile::Full, Role::View, None), (1080, 30, 1_600_000));
     assert_eq!(video_settings(Profile::Balanced, Role::View, desktop), Profile::Balanced.settings(Role::View));
+    assert_eq!(video_settings(Profile::Full, Role::Control, desktop), Profile::Full.settings(Role::Control));
+    for role in [Role::View, Role::Control] {
+        assert_eq!(video_settings(Profile::Full, role, Some([2560, 1440])), (2560, 30, 5_500_000));
+        assert_eq!(video_settings(Profile::Balanced, role, Some([2560, 1440])), Profile::Balanced.settings(role));
+    }
 }
 
 async fn run_peer(
@@ -862,7 +867,7 @@ async fn run_peer(
                 if gate.closed() { break; }
                 let compact = matches!(&message, ClientMessage::CompactFocus(_));
                 let message = match message {
-                    ClientMessage::CompactFocus(view) if device.role == Role::View => {
+                    ClientMessage::CompactFocus(view) if device.role == Role::View || supports_fit_handoff => {
                         let (x, y) = view.viewport().center();
                         if channel == Channel::Fast && channels.fast.buffered_amount() < 512 {
                             let mut receipt = *b"RA\0\0\0\0";
@@ -911,11 +916,11 @@ async fn run_peer(
                             leases.held.release();
                         }
                     }
-                    ClientMessage::VideoViewport { size } if channel == Channel::Control && device.role == Role::View => {
+                    ClientMessage::VideoViewport { size } if channel == Channel::Control => {
                         if size.iter().any(|value| !(1..=65_536).contains(value)) {
                             continue;
                         }
-                        let (legacy_limit, _, _) = Profile::Full.settings(Role::View);
+                        let (legacy_limit, _, _) = Profile::Full.settings(device.role);
                         let wide_viewport = (size[0].max(size[1]) > legacy_limit).then_some(size);
                         if desktop_viewport == wide_viewport { continue; }
                         desktop_viewport = wide_viewport;
@@ -958,7 +963,9 @@ async fn run_peer(
                         if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
                             let focus = enabled.then_some((x, y));
                             let previous_size = detail_request.and_then(DetailRequest::rendered);
-                            let view = detail.filter(|request| device.role == Role::View && request.valid());
+                            let view = detail.filter(|request| {
+                                (device.role == Role::View || supports_fit_handoff) && request.valid()
+                            });
                             if let Some(view) = view.filter(|request| request.progressive) {
                                 if detail_request.is_some_and(|old| old.id >= view.id) {
                                     continue;
@@ -1148,7 +1155,7 @@ async fn run_peer(
                 } else if await_overview && patches.overview_acked() {
                     await_overview = false;
                 }
-                let quick_updates = device.role == Role::View && patch_window > 1;
+                let quick_updates = patch_window > 1 && (device.role == Role::View || supports_fit_handoff);
                 if cursor_sample != frame.cursor {
                     cursor_sample = frame.cursor;
                     cursor_seq += 1;
@@ -1225,7 +1232,7 @@ async fn run_peer(
                         "source_width":frame.geometry.width, "source_height":frame.geometry.height,
                         "display":crate::screen::source_id(frame.geometry.source),
                         "tile_cache":true,"detail_pipeline":true,"keep_view_lease":device.role == Role::View,
-                        "compact_focus":device.role == Role::View, "text_input":true,
+                        "compact_focus":device.role == Role::View || supports_fit_handoff, "text_input":true,
                         "ordered_drag":device.role == Role::Control,
                         "hold_video":hold_video,
                         "bitrate":bitrate, "rtt":feedback.rtt, "cursor":frame.cursor, "cursor_seq":cursor_seq,
@@ -1307,7 +1314,7 @@ async fn run_peer(
                             let zoomed_view = detail_request.filter(|r| r.zoomed && r.rendered().is_some());
                             let regions = if let Some(view) = zoomed_view {
                                 [Some(view.viewport()), None, None]
-                            } else if fast_fit {
+                            } else if fast_fit || configured == Profile::Full {
                                 [None; 3]
                             } else if device.role == Role::View {
                                 [detail_request.filter(|request| request.zoomed).map(DetailRequest::viewport).or(pinned_region),
@@ -1315,6 +1322,7 @@ async fn run_peer(
                             } else {
                                 [pinned_region.or_else(|| (configured == Profile::Economy).then(|| Region::around(focus, 0.2, 0.2))), None, None]
                             };
+                            let desktop_fit = desktop_fit.map(|size| (size, Profile::Full.settings(device.role).0));
                             video.capture_frame(&to_video(&frame, max_width, &regions, detail_request, desktop_fit, &mut rgba));
                             last_content = content;
                             last_video = Some(now);
@@ -1336,12 +1344,11 @@ async fn run_peer(
 
 fn video_settings(profile: Profile, role: Role, desktop_viewport: Option<[u32; 2]>) -> (u32, u32, u32) {
     let (limit, fps, rate) = profile.settings(role);
-    if profile == Profile::Full && role == Role::View
-        && desktop_viewport.is_some_and(|[w, h]| w.max(h) > limit)
-    {
-        (1920, fps, 4_000_000)
-    } else {
-        (limit, fps, rate)
+    let edge = desktop_viewport.map_or(0, |[w, h]| w.max(h));
+    match edge {
+        1921.. if profile == Profile::Full => (2560, fps, 5_500_000),
+        _ if profile == Profile::Full && edge > limit => (1920, fps, 4_000_000),
+        _ => (limit, fps, rate),
     }
 }
 
@@ -1376,16 +1383,15 @@ fn to_video(
     maximum: u32,
     regions: &[Option<Region>],
     detail: Option<DetailRequest>,
-    desktop_viewport: Option<[u32; 2]>,
+    desktop_fit: Option<([u32; 2], u32)>,
     rgba: &mut Vec<u8>,
 ) -> VideoFrame<I420Buffer> {
     let detail_size = detail.and_then(DetailRequest::rendered);
-    let rendered = detail_size.or(desktop_viewport);
+    let rendered = detail_size.or(desktop_fit.map(|(size, _)| size));
     let fit = |limit, size| patches::fit_viewer(frame.geometry.width, frame.geometry.height, limit, size);
     let (mut width, mut height) = fit(maximum, rendered);
-    if detail_size.is_none() && desktop_viewport.is_some() {
+    if let Some((_, baseline)) = desktop_fit.filter(|_| detail_size.is_none()) {
         // A tall or narrow viewport can have a large edge but little room for the source aspect.
-        let (baseline, _, _) = Profile::Full.settings(Role::View);
         let (min_width, min_height) = fit(maximum.min(baseline), None);
         width = width.max(min_width);
         height = height.max(min_height);
