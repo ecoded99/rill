@@ -372,14 +372,14 @@ async function monitorCases(page, topology) {
         if (packet.type !== "click_result" || packet.serial !== serial) return;
         clearTimeout(timeout);
         control.removeEventListener("message", observe);
-        resolve(packet.applied);
+        resolve({ applied: packet.applied, reason: packet.reason });
       }
       control.addEventListener("message", observe);
       control.send(JSON.stringify({ type: "input", event: "click", revision, serial, button: 0, ...point }));
     }), { revision, serial, point });
   }
-  assert.equal(await confirmedClick(second.revision, 92), false);
-  assert.equal(await confirmedClick(all.revision, 93), true);
+  assert.deepEqual(await confirmedClick(second.revision, 92), { applied: false, reason: "display_changed" });
+  assert.deepEqual(await confirmedClick(all.revision, 93), { applied: true, reason: null });
   await page.waitForFunction(({ x, y }) => {
     const canvas = document.getElementById("patch-canvas");
     const [red, green] = canvas.getContext("2d").getImageData(

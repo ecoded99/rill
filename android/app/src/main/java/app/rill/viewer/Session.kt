@@ -86,7 +86,7 @@ internal interface SessionListener {
     fun track(track: VideoTrack?)
     fun picture(picture: Picture)
     fun textResult(serial: Int, applied: Boolean)
-    fun clickResult(serial: Int, applied: Boolean)
+    fun clickResult(serial: Int, applied: Boolean, reason: String?)
     fun displays(catalog: DisplayCatalog?)
     fun patch(bitmap: Bitmap)
     fun detail(tile: DetailTile)
@@ -484,7 +484,10 @@ internal class Session(
                 listener.textResult(data.getInt("serial"), data.getBoolean("applied"))
             }
             "click_result" -> if (path == active) {
-                listener.clickResult(data.getInt("serial"), data.getBoolean("applied"))
+                listener.clickResult(
+                    data.getInt("serial"), data.getBoolean("applied"),
+                    if (data.isNull("reason")) null else data.optString("reason"),
+                )
             }
             "status" -> if (path == active) {
                 reportedWait = null

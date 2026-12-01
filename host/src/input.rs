@@ -5,6 +5,18 @@ use tokio::sync::oneshot;
 
 const MAX_TEXT_UNITS: usize = 256;
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InputResult {
+    Applied,
+    DisplayChanged,
+    CaptureUnavailable,
+    OutsideDisplay,
+    DesktopUnavailable,
+    InputUnavailable,
+    WindowsRejected,
+}
+
 fn valid_text(text: &str) -> bool {
     text.len() <= MAX_TEXT_UNITS * 4 && text.encode_utf16().count() <= MAX_TEXT_UNITS
         && text.chars().any(|ch| !ch.is_control())
@@ -97,10 +109,10 @@ impl HeldInput {
         }
     }
 
-    pub fn apply_text(&mut self, text: String, display: Geometry, synthetic: bool) -> oneshot::Receiver<bool> {
+    pub(crate) fn apply_text(&mut self, text: String, display: Geometry, synthetic: bool) -> oneshot::Receiver<InputResult> {
         let (reply, receipt) = oneshot::channel();
         if !valid_text(&text) {
-            let _ = reply.send(false);
+            let _ = reply.send(InputResult::WindowsRejected);
             return receipt;
         }
         #[cfg(windows)]
@@ -110,14 +122,23 @@ impl HeldInput {
         }
         #[cfg(not(windows))]
         let _ = display;
-        let _ = reply.send(synthetic || native::text(&text));
+        let result = if synthetic || native::text(&text) {
+            InputResult::Applied
+        } else {
+            InputResult::WindowsRejected
+        };
+        let _ = reply.send(result);
         receipt
     }
 
-    pub fn apply_click(&mut self, x: f32, y: f32, button: u8, display: Geometry, synthetic: bool) -> oneshot::Receiver<bool> {
+    pub(crate) fn apply_click(&mut self, x: f32, y: f32, button: u8, display: Geometry, synthetic: bool) -> oneshot::Receiver<InputResult> {
         let (reply, receipt) = oneshot::channel();
-        if button >= 3 || display.point(x, y).is_none() || self.buttons.contains(&button) {
-            let _ = reply.send(false);
+        if button >= 3 || self.buttons.contains(&button) {
+            let _ = reply.send(InputResult::WindowsRejected);
+            return receipt;
+        }
+        if display.point(x, y).is_none() {
+            let _ = reply.send(InputResult::OutsideDisplay);
             return receipt;
         }
         #[cfg(windows)]
@@ -125,7 +146,7 @@ impl HeldInput {
             service.click(x, y, button, display, reply);
             return receipt;
         }
-        let _ = reply.send(synthetic || native::click(display, x, y, button));
+        let _ = reply.send(if synthetic { InputResult::Applied } else { native::click(display, x, y, button) });
         receipt
     }
 
@@ -152,7 +173,7 @@ impl Drop for HeldInput {
 
 #[cfg(windows)]
 mod native {
-    use super::Geometry;
+    use super::{Geometry, InputResult};
     use std::mem::size_of;
     use windows::Win32::{
         Foundation::POINT,
@@ -221,14 +242,14 @@ mod native {
         }
     }
 
-    pub fn click(display: Geometry, x: f32, y: f32, button: u8) -> bool {
-        let Some((x, y)) = absolute_position(display, x, y) else { return false; };
+    pub fn click(display: Geometry, x: f32, y: f32, button: u8) -> InputResult {
+        let Some((x, y)) = absolute_position(display, x, y) else { return InputResult::OutsideDisplay; };
         let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         let input = [mouse_event(flags, 0, x, y), mouse_event(button_flags(button, true), 0, 0, 0),
             mouse_event(button_flags(button, false), 0, 0, 0)];
         let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
         if sent == 2 { self::button(button, false); }
-        sent == input.len() as u32
+        if sent == input.len() as u32 { InputResult::Applied } else { InputResult::WindowsRejected }
     }
 
     pub fn button(button: u8, down: bool) -> bool {
@@ -318,12 +339,12 @@ fn text_limit_counts_windows_utf16_units() {
 
 #[cfg(not(windows))]
 mod native {
-    use super::Geometry;
+    use super::{Geometry, InputResult};
     pub fn position(_: Geometry, _: f32, _: f32) {}
     pub fn position_valid(_: Geometry, _: f32, _: f32) -> bool {
         false
     }
-    pub fn click(_: Geometry, _: f32, _: f32, _: u8) -> bool { false }
+    pub fn click(_: Geometry, _: f32, _: f32, _: u8) -> InputResult { InputResult::WindowsRejected }
     pub fn button(_: u8, _: bool) -> bool {
         false
     }

@@ -1,5 +1,5 @@
 use crate::{
-    input::{HeldInput, Input},
+    input::{HeldInput, Input, InputResult},
     patches::{self, DetailRequest, Patches},
     screen::{Frame, Geometry, Region, Screen},
 };
@@ -577,6 +577,12 @@ fn send(channel: &DataChannel, value: Value) -> bool {
     channel.buffered_amount() < 4_096 && channel.send(value.to_string().as_bytes(), false).is_ok()
 }
 
+fn send_click_result(channel: &DataChannel, serial: u32, result: InputResult) {
+    let applied = result == InputResult::Applied;
+    send(channel, json!({"type":"click_result", "serial":serial, "applied":applied,
+        "reason": (!applied).then_some(result)}));
+}
+
 #[derive(Default)]
 struct Sample {
     received: Option<Instant>,
@@ -838,8 +844,8 @@ async fn run_peer(
     let mut epoch = 0u32;
     let mut input_serial = 0u32;
     let mut text_serial = 0u32;
-    let mut pending_text = None::<(u32, oneshot::Receiver<bool>, Instant)>;
-    let mut pending_clicks = Vec::<(u32, oneshot::Receiver<bool>, Instant)>::new();
+    let mut pending_text = None::<(u32, oneshot::Receiver<InputResult>, Instant)>;
+    let mut pending_clicks = Vec::<(u32, oneshot::Receiver<InputResult>, Instant)>::new();
     let mut input_revision = 0u32;
     let mut previous_display = None;
     let mut await_overview = false;
@@ -1002,30 +1008,40 @@ async fn run_peer(
                             leases.held.release();
                             continue;
                         }
-                        let target = geometry.filter(|display| input_revision == revision
-                            && (!await_overview || patches.overview_acked())
-                            && rill.screen.current().is_some_and(|frame| frame.geometry == *display && frame.captured.elapsed() < Duration::from_secs(1)));
+                        let target = geometry.ok_or(InputResult::CaptureUnavailable).and_then(|display| {
+                            if input_revision != revision || (await_overview && !patches.overview_acked()) {
+                                return Err(InputResult::DisplayChanged);
+                            }
+                            match rill.screen.current().filter(|frame| frame.captured.elapsed() < Duration::from_secs(1)) {
+                                Some(frame) if frame.geometry == display => Ok(display),
+                                Some(_) => Err(InputResult::DisplayChanged),
+                                None => Err(InputResult::CaptureUnavailable),
+                            }
+                        });
                         if let Input::Click { x, y, button } = command {
-                            if let Some(display) = target.filter(|_| pending_clicks.len() < 8) {
+                            let target = target.and_then(|display| {
+                                if pending_clicks.len() < 8 { Ok(display) } else { Err(InputResult::InputUnavailable) }
+                            });
+                            if let Ok(display) = target {
                                 channel.accept_input_serial(&mut input_serial, serial);
                                 let mut receipt = leases.held.apply_click(x, y, button, display, rill.synthetic);
                                 if rill.synthetic {
-                                    let applied = receipt.try_recv().unwrap_or(false);
-                                    if applied && button == 0 { rill.screen.click_test_target(display, x, y); }
-                                    send(&channels.control, json!({"type":"click_result", "serial":serial, "applied":applied}));
+                                    let result = receipt.try_recv().unwrap_or(InputResult::InputUnavailable);
+                                    if result == InputResult::Applied && button == 0 { rill.screen.click_test_target(display, x, y); }
+                                    send_click_result(&channels.control, serial, result);
                                 } else {
                                     pending_clicks.push((serial, receipt, Instant::now()));
                                 }
                                 leases.last_input = Some(Instant::now());
                                 last_activity = Some(((x, y), Instant::now()));
                                 next_frame = Instant::now();
-                            } else {
-                                send(&channels.control, json!({"type":"click_result", "serial":serial, "applied":false}));
+                            } else if let Err(failure) = target {
+                                send_click_result(&channels.control, serial, failure);
                             }
                             continue;
                         }
                         if let Input::Text { text } = command {
-                            if let Some(display) = target.filter(|_| serial > text_serial && pending_text.is_none()) {
+                            if let Some(display) = target.ok().filter(|_| serial > text_serial && pending_text.is_none()) {
                                 pending_text = Some((serial, leases.held.apply_text(text, display, rill.synthetic), Instant::now()));
                             } else {
                                 send(&channels.control, json!({"type":"text_result", "serial":serial, "applied":false}));
@@ -1033,7 +1049,7 @@ async fn run_peer(
                             text_serial = text_serial.max(serial);
                             continue;
                         }
-                        if let Some(display) = target {
+                        if let Ok(display) = target {
                             if channel.accept_input_serial(&mut input_serial, serial) {
                                 leases.held.apply(command.clone(), display, rill.synthetic);
                                 leases.last_input = Some(Instant::now());
@@ -1063,17 +1079,17 @@ async fn run_peer(
             _ = tick.tick() => {
                 let now = Instant::now();
                 pending_clicks.retain_mut(|(serial, receipt, started)| {
-                    let applied = match receipt.try_recv() {
-                        Ok(applied) => applied,
+                    let result = match receipt.try_recv() {
+                        Ok(result) => result,
                         Err(oneshot::error::TryRecvError::Empty) if started.elapsed() < Duration::from_secs(3) => return true,
-                        Err(_) => false,
+                        Err(_) => InputResult::InputUnavailable,
                     };
-                    send(&channels.control, json!({"type":"click_result", "serial":*serial, "applied":applied}));
+                    send_click_result(&channels.control, *serial, result);
                     false
                 });
                 if let Some((serial, receipt, started)) = &mut pending_text {
                     let applied = match receipt.try_recv() {
-                        Ok(applied) => Some(applied),
+                        Ok(result) => Some(result == InputResult::Applied),
                         Err(oneshot::error::TryRecvError::Empty) if started.elapsed() < Duration::from_secs(4) => None,
                         Err(_) => Some(false),
                     };

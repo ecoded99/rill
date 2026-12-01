@@ -45,6 +45,9 @@ class RemoteInputTest {
         assertNull(input.clickMessage)
         input.clickResult(2, false)
         assertEquals("Windows couldn’t apply the click.", input.clickMessage)
+        input.click(0)
+        input.clickResult(2, false, "input_unavailable")
+        assertEquals("The Windows input service didn’t confirm the click.", input.clickMessage)
         input.release()
     }
 

@@ -4,7 +4,7 @@
 use crate::{
     Host, HostConfig,
     access::replace,
-    input::{HeldInput, Input},
+    input::{HeldInput, Input, InputResult},
     screen::{Display, Frame, Geometry, Screen},
 };
 use anyhow::{Context, Result, ensure};
@@ -91,7 +91,7 @@ const BROKER: &str = "RillConsole";
 const TRANSPORT: &str = "RillTransport";
 const ADMIN: &str = r"\\.\pipe\Rill.Management.1";
 const FRAMES: &str = r"\\.\pipe\Rill.Display.1";
-const INPUT: &str = r"\\.\pipe\Rill.Input.1";
+const INPUT: &str = r"\\.\pipe\Rill.Input.2";
 // The deterministic service SID for the SCM name RillTransport.
 const TRANSPORT_SID: &str = "S-1-5-80-3601825723-897998506-2004219396-3335432892-1408147520";
 
@@ -843,6 +843,53 @@ mod tests {
     }
 
     #[test]
+    fn empty_capture_poll_preserves_only_a_recent_frame_of_the_same_selection() {
+        let frame = Frame {
+            geometry: Geometry { left: 0, top: 0, width: 2, height: 2, revision: 1, source: 7 },
+            pixels: Arc::new(image::RgbImage::new(2, 2)),
+            damage: None,
+            captured: Instant::now(),
+            cursor: None,
+            activity: None,
+            focused_window: None,
+        };
+        assert!(keep_frame_during_poll_gap(Some(&frame), true, 7, 7, true));
+        assert!(!keep_frame_during_poll_gap(Some(&frame), false, 7, 7, true));
+        assert!(!keep_frame_during_poll_gap(Some(&frame), true, 7, 8, true));
+        assert!(!keep_frame_during_poll_gap(Some(&frame), true, 8, 8, true));
+        assert!(!keep_frame_during_poll_gap(Some(&frame), true, 7, 7, false));
+        let expired = Frame { captured: Instant::now() - Duration::from_secs(1), ..frame };
+        assert!(!keep_frame_during_poll_gap(Some(&expired), true, 7, 7, true));
+    }
+
+    #[test]
+    fn console_input_receipt_preserves_the_rejection_reason() -> Result<()> {
+        let name = format!(r"\\.\pipe\Rill.Input.Result.Test.{}", std::process::id());
+        let acl = format!("D:P(A;;GA;;;{})", current_user()?);
+        let name_for_server = name.clone();
+        let (received, wait) = mpsc::channel();
+        let sender = thread::spawn(move || -> Result<()> {
+            let mut pipe = server(&name_for_server, &acl)?;
+            write_message(&mut pipe, &InputResult::CaptureUnavailable)?;
+            wait.recv_timeout(Duration::from_secs(2))?;
+            Ok(())
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut pipe = loop {
+            match OpenOptions::new().read(true).write(true).open(&name) {
+                Ok(pipe) => break pipe,
+                Err(error) if Instant::now() >= deadline => return Err(error.into()),
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let result = read_input_result(&mut pipe);
+        received.send(())?;
+        sender.join().expect("receipt thread panicked")?;
+        assert_eq!(result?, InputResult::CaptureUnavailable);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires an isolated Windows LocalSystem process and an active console session"]
     fn duplicated_broker_token_can_move_to_console_session() -> Result<()> {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
@@ -1013,6 +1060,7 @@ fn display_reply(
 
 fn serve_input(screen: Arc<Screen>) {
     let acl = helper_pipe_acl();
+    let mut last_problem = None;
     loop {
         let mut pipe = match server(INPUT, &acl) {
             Ok(pipe) => pipe,
@@ -1023,49 +1071,86 @@ fn serve_input(screen: Arc<Screen>) {
         };
         let mut held = HeldInput::default();
         while let Ok(message) = read_message::<InputDelivery>(&mut pipe) {
-            let mut applied = false;
             let confirmed = matches!(&message, InputDelivery::Text { .. } | InputDelivery::Click { .. });
-            on_active_desktop(|| match message {
-                InputDelivery::Release => held.release(),
+            let current = || screen.current().filter(|frame| frame.captured.elapsed() < Duration::from_secs(1));
+            let validate = |display| match current() {
+                Some(frame) if frame.geometry == display => Ok(()),
+                Some(_) => Err(InputResult::DisplayChanged),
+                None => Err(InputResult::CaptureUnavailable),
+            };
+            let result = on_active_desktop(|| match message {
+                InputDelivery::Release => {
+                    held.release();
+                    InputResult::Applied
+                }
                 InputDelivery::Apply { event, display } => {
-                    if screen.current().is_some_and(|frame| {
-                        frame.geometry == display
-                            && frame.captured.elapsed() < Duration::from_secs(1)
-                    }) {
+                    if validate(display).is_ok() {
                         held.apply(event, display, false);
                     }
+                    InputResult::Applied
                 }
                 InputDelivery::Text { text, display } => {
-                    applied = screen.current().is_some_and(|frame| {
-                        frame.geometry == display && frame.captured.elapsed() < Duration::from_secs(1)
-                    }) && held.apply_text(text, display, false).try_recv().unwrap_or(false);
+                    match validate(display) {
+                        Ok(()) => held.apply_text(text, display, false).try_recv().unwrap_or(InputResult::InputUnavailable),
+                        Err(failure) => failure,
+                    }
                 }
                 InputDelivery::Click { x, y, button, display } => {
-                    applied = screen.current().is_some_and(|frame| {
-                        frame.geometry == display && frame.captured.elapsed() < Duration::from_secs(1)
-                    }) && held.apply_click(x, y, button, display, false).try_recv().unwrap_or(false);
+                    match validate(display) {
+                        Ok(()) => held.apply_click(x, y, button, display, false).try_recv().unwrap_or(InputResult::InputUnavailable),
+                        Err(failure) => failure,
+                    }
                 }
             });
-            if confirmed && write_message(&mut pipe, &applied).is_err() {
-                break;
+            if confirmed {
+                let receipt = match result {
+                    Ok(result) => {
+                        let problem = (result != InputResult::Applied).then(|| format!("{result:?}"));
+                        record_input_problem(BROKER, &mut last_problem, problem);
+                        result
+                    }
+                    Err(error) => {
+                        record_input_problem(BROKER, &mut last_problem, Some(format!("{error:#}")));
+                        InputResult::DesktopUnavailable
+                    }
+                };
+                if write_message(&mut pipe, &receipt).is_err() {
+                    break;
+                }
             }
         }
-        on_active_desktop(|| held.release());
+        let _ = on_active_desktop(|| held.release());
     }
 }
 
-fn on_active_desktop(apply: impl FnOnce()) {
+fn record_input_problem(source: &str, last: &mut Option<String>, problem: Option<String>) {
+    if *last != problem {
+        if let Some(reason) = &problem {
+            report_local_event(source, EVENTLOG_WARNING_TYPE, &wide(format!("Rill input: {reason}")));
+        }
+        *last = problem;
+    }
+}
+
+fn on_active_desktop<T>(apply: impl FnOnce() -> T) -> Result<T> {
     unsafe {
         let current = GetThreadDesktop(GetCurrentThreadId());
+        if current.is_null() {
+            return Err(io::Error::last_os_error()).context("get the input thread desktop");
+        }
         let input = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
         if input.is_null() {
-            return;
+            return Err(io::Error::last_os_error()).context("open the active Windows desktop");
         }
-        if SetThreadDesktop(input) != 0 {
-            apply();
+        let result = if SetThreadDesktop(input) != 0 {
+            let result = apply();
             SetThreadDesktop(current);
-        }
+            Ok(result)
+        } else {
+            Err(io::Error::last_os_error()).context("attach to the active Windows desktop")
+        };
         CloseDesktop(input);
+        result
     }
 }
 
@@ -1119,6 +1204,14 @@ pub(crate) fn receive_frames(
                             Ordering::Acquire,
                         );
                     }
+                    let keep_previous = data.image.is_none()
+                        && keep_frame_during_poll_gap(
+                            previous.as_deref(),
+                            active && viewers.load(Ordering::Relaxed) > 0,
+                            requested,
+                            selected.load(Ordering::Acquire),
+                            displays.borrow().as_slice() == data.displays.as_slice(),
+                        );
                     crate::screen::publish_displays(&displays, data.displays);
                     if let Some(info) = data.image {
                         let (width, height) = (info.display.width, info.display.height);
@@ -1157,7 +1250,7 @@ pub(crate) fn receive_frames(
                             focused_window: info.focused_window,
                         }));
                         frames.send_replace(previous.clone());
-                    } else {
+                    } else if !keep_previous {
                         previous = None;
                         frames.send_replace(None);
                     }
@@ -1176,25 +1269,41 @@ pub(crate) fn receive_frames(
     }
 }
 
+fn keep_frame_during_poll_gap(
+    previous: Option<&Frame>,
+    active: bool,
+    requested: u64,
+    selected: u64,
+    same_catalog: bool,
+) -> bool {
+    // Keep the original timestamp. The helper still validates the live capture
+    // before applying an input, and a source or topology change invalidates it.
+    active && requested == selected && same_catalog && previous.is_some_and(|frame| {
+        frame.geometry.matches_selection(selected)
+            && frame.captured.elapsed() < Duration::from_millis(750)
+    })
+}
+
 struct QueuedInput {
     revision: u64,
     delivery: InputDelivery,
-    reply: Option<oneshot::Sender<bool>>,
+    reply: Option<oneshot::Sender<InputResult>>,
 }
 
-fn read_input_result(pipe: &mut File) -> Result<bool> {
+fn read_input_result(pipe: &mut File) -> Result<InputResult> {
     let deadline = Instant::now() + Duration::from_millis(650);
     loop {
-        let mut prefix = [0u8; 9];
+        let mut prefix = [0u8; 4];
         let mut read = 0;
+        let mut available = 0;
         if unsafe { PeekNamedPipe(pipe.as_raw_handle(), prefix.as_mut_ptr().cast(), prefix.len() as u32,
-                &mut read, null_mut(), null_mut()) } == 0 {
+                &mut read, &mut available, null_mut()) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
         if read >= 4 {
             let size = u32::from_le_bytes(prefix[..4].try_into().unwrap());
-            ensure!((4..=5).contains(&size), "invalid input receipt");
-            if read >= 4 + size {
+            ensure!((1..=64).contains(&size), "invalid input receipt");
+            if available >= 4 + size {
                 return read_message(pipe);
             }
         }
@@ -1216,6 +1325,7 @@ impl InputProxy {
         thread::spawn(move || {
             let mut connection = None;
             let mut sent = 0;
+            let mut last_problem = None;
             loop {
                 let next = match receive.recv_timeout(Duration::from_millis(80)) {
                     Ok(value) => Some(value),
@@ -1232,17 +1342,26 @@ impl InputProxy {
                     sent = current;
                 }
                 if let Some(action) = next.filter(|action| action.revision == current) {
-                    if connection.is_none() {
-                        connection = client(INPUT, WinLocalSystemSid).ok();
-                    }
-                    let result = connection.as_mut().context("input desktop unavailable").and_then(|pipe| {
-                        write_message(pipe, &action.delivery)?;
-                        if action.reply.is_some() { read_input_result(pipe) } else { Ok(true) }
-                    });
+                    let result = (|| {
+                        if connection.is_none() {
+                            connection = Some(client(INPUT, WinLocalSystemSid)?);
+                        }
+                        let pipe = connection.as_mut().unwrap();
+                        write_message(pipe, &action.delivery).context("send input to the console helper")?;
+                        if action.reply.is_some() {
+                            read_input_result(pipe).context("read the console input receipt")
+                        } else {
+                            Ok(InputResult::Applied)
+                        }
+                    })();
                     if result.is_err() {
                         connection = None;
                     }
-                    if let Some(reply) = action.reply { let _ = reply.send(result.unwrap_or(false)); }
+                    if let Some(reply) = action.reply {
+                        let problem = result.as_ref().err().map(|error| format!("{error:#}"));
+                        record_input_problem(TRANSPORT, &mut last_problem, problem);
+                        let _ = reply.send(result.unwrap_or(InputResult::InputUnavailable));
+                    }
                 }
             }
         });
@@ -1257,15 +1376,15 @@ impl InputProxy {
         self.queue(InputDelivery::Apply { event, display }, None);
     }
 
-    pub fn text(&self, text: String, display: Geometry, reply: oneshot::Sender<bool>) {
+    pub fn text(&self, text: String, display: Geometry, reply: oneshot::Sender<InputResult>) {
         self.queue(InputDelivery::Text { text, display }, Some(reply));
     }
 
-    pub fn click(&self, x: f32, y: f32, button: u8, display: Geometry, reply: oneshot::Sender<bool>) {
+    pub fn click(&self, x: f32, y: f32, button: u8, display: Geometry, reply: oneshot::Sender<InputResult>) {
         self.queue(InputDelivery::Click { x, y, button, display }, Some(reply));
     }
 
-    fn queue(&self, delivery: InputDelivery, reply: Option<oneshot::Sender<bool>>) {
+    fn queue(&self, delivery: InputDelivery, reply: Option<oneshot::Sender<InputResult>>) {
         let revision = self.generation.load(Ordering::Acquire);
         if self.send.try_send(QueuedInput { revision, delivery, reply }).is_err() {
             self.reset();
