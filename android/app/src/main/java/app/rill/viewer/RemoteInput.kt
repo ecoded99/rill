@@ -42,9 +42,10 @@ internal class RemoteInput(
         private set
     var pointer by mutableStateOf<Offset?>(null)
         private set
-    val displayedPointer get() = pointer ?: hostPointer()
+    val displayedPointer get() = pointer ?: if (gestureInProgress) gesturePointer else hostPointer()
     private var pointerSettle: Job? = null
-    private var gestureInProgress = false
+    private var gestureInProgress by mutableStateOf(false)
+    private var gesturePointer: Offset? = null
     private var gestureMoved = false
     private var nextMove = 0L
     private var moveDirty = false
@@ -113,6 +114,7 @@ internal class RemoteInput(
                 if (dragEpoch != null) endDrag()
                 gestureEpoch++
                 gestureInProgress = false
+                gesturePointer = null
                 discardMove()
                 if (!dragging) settlePointer()
             }
@@ -137,6 +139,7 @@ internal class RemoteInput(
 
     fun beginGesture(): Long? {
         if (!canTrackGesture()) return null
+        gesturePointer = displayedPointer
         gestureInProgress = true
         // Keep the shown target steady while the finger is down, even if a
         // delayed host position arrives or the previous move times out.
@@ -160,6 +163,7 @@ internal class RemoteInput(
             flushMove(ordered = true, force = !hostAtPointer())
         }
         gestureInProgress = false
+        gesturePointer = null
         if (!dragging) settlePointer()
         gestureMoved = false
     }
@@ -172,6 +176,8 @@ internal class RemoteInput(
     }
 
     private fun position() = displayedPointer ?: Offset(.5f, .5f)
+
+    private fun buttonTarget() = displayedPointer ?: Offset(.5f, .5f).takeUnless { picture()?.nativeCursor == true }
 
     private fun hostAtPointer(): Boolean {
         val local = pointer ?: return true
@@ -249,14 +255,14 @@ internal class RemoteInput(
             reportClickFailure("Wait for a live picture before clicking.")
             return
         }
-        val visible = displayedPointer
-        if (visible == null && picture()?.nativeCursor == true) {
+        val where = buttonTarget()
+        if (where == null) {
             reportClickFailure("Move the pointer onto the shared display before clicking.")
             return
         }
-        val where = visible ?: position()
         discardMove()
         gestureMoved = false
+        pointer = where
         settlePointer()
         if (picture()?.clickReceipt == true) {
             clickNotice?.cancel()
@@ -303,9 +309,11 @@ internal class RemoteInput(
     fun startDrag(epoch: Long? = null): Boolean {
         if (epoch != null && !acceptsGesture(epoch)) return false
         if (canSend() && !dragging) {
+            val where = buttonTarget() ?: return false
             discardMove()
-            dragging = button(0, true)
+            dragging = button(0, true, where)
             if (dragging) {
+                pointer = where
                 pointerSettle?.cancel()
                 pointerSettle = null
                 dragEpoch = epoch
@@ -363,6 +371,7 @@ internal class RemoteInput(
     private fun releaseControls() {
         gestureEpoch++
         gestureInProgress = false
+        gesturePointer = null
         gestureMoved = false
         discardMove()
         send("release", JSONObject())
@@ -442,7 +451,7 @@ internal fun Modifier.remoteTouchpad(
         val epoch = input.beginGesture() ?: return@awaitEachGesture
         first.consume()
         val gesture = TouchpadGesture(first, viewConfiguration.touchSlop,
-            viewConfiguration.longPressTimeoutMillis, 26.dp.toPx())
+            viewConfiguration.longPressTimeoutMillis, 26.dp.toPx(), heldDrag = input.dragging)
         var completed = false
         var zoomed = false
         try {

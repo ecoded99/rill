@@ -16,10 +16,12 @@ internal class TouchpadGesture(
     private val slop: Float,
     private val holdMillis: Long,
     private val scrollStep: Float,
+    heldDrag: Boolean = false,
 ) {
     private enum class Mode { Pending, Move, Scroll, Zoom, Ignore }
 
     private var mode = Mode.Pending
+    private var dragging = heldDrag
     private val origins = mutableMapOf(first.id to first.position)
     private var pairCenter = Offset.Zero
     private var pairSpan = Offset.Zero
@@ -54,16 +56,24 @@ internal class TouchpadGesture(
 
     private fun updatePointer(change: PointerInputChange, heldMillis: Long): TouchpadAction? {
         val displacement = change.position - first.position
-        if (mode == Mode.Pending && displacement.getDistance() > slop) {
+        val distance = displacement.getDistance()
+        if (mode == Mode.Pending && distance > slop) {
             if (!change.pressed) {
                 tapPossible = false
                 return null
             }
             mode = Mode.Move
-            return TouchpadAction.Move(displacement, startDrag = heldMillis >= holdMillis)
+            val startDrag = !dragging && heldMillis >= holdMillis
+            dragging = dragging || startDrag
+            // The movement used to recognize a drag can include the finger shifting as it presses.
+            val delta = if (dragging) displacement * ((distance - slop) / distance) else displacement
+            return TouchpadAction.Move(delta, startDrag)
         }
         val delta = change.position - change.previousPosition
-        return if (mode == Mode.Move && delta != Offset.Zero) TouchpadAction.Move(delta) else null
+        // A drag ends at the last pressed sample. Lifting the finger can shift its reported center.
+        return if (mode == Mode.Move && (change.pressed || !dragging) && delta != Offset.Zero) {
+            TouchpadAction.Move(delta)
+        } else null
     }
 
     private fun updatePair(changes: List<PointerInputChange>, pressed: Int, pairing: Boolean): TouchpadAction? {

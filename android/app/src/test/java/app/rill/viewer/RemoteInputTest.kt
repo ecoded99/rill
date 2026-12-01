@@ -69,6 +69,31 @@ class RemoteInputTest {
         assertEquals(Offset(.75f, .5f), input.displayedPointer)
     }
 
+    @Test fun hostFeedbackDuringAPressCannotMoveTheClickOrDragOrigin() = runBlocking {
+        val anchor = Offset(.3f, .25f)
+        val fixture = Fixture(this, frame = Picture("video", 1, 640, 360, anchor.x, anchor.y,
+            clickReceipt = true, nativeCursor = true))
+        val input = fixture.input
+        val tap = checkNotNull(input.beginGesture())
+        fixture.picture = fixture.picture.copy(pointerY = .45f)
+        input.hostPointerChanged()
+        assertEquals(anchor, input.displayedPointer)
+        input.click(0)
+        assertEquals(.25, fixture.packets.single().fields.getDouble("y"), .0001)
+        input.finishGesture(tap, completed = true)
+        input.clickResult(2, true)
+
+        val drag = checkNotNull(input.beginGesture())
+        fixture.picture = fixture.picture.copy(pointerY = .6f)
+        input.hostPointerChanged()
+        assertTrue(input.startDrag(drag))
+        input.move(Offset(.1f, 0f))
+        input.finishGesture(drag, completed = true)
+        assertEquals(listOf("click", "button", "move", "button"), fixture.packets.map { it.event })
+        fixture.packets.forEach { assertEquals(.25, it.fields.getDouble("y"), .0001) }
+        input.resetPointer()
+    }
+
     @Test fun edgeTapKeepsItsTargetThroughDelayedHostFeedback() = runBlocking {
         val fixture = Fixture(this, frame = Picture("video", 1, 640, 360, .75f, .25f,
             clickReceipt = true, nativeCursor = true))
