@@ -1,6 +1,7 @@
 package app.rill.viewer
 
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -66,6 +67,37 @@ class RemoteInputTest {
         fixture.picture = fixture.picture.copy(pointerX = .75f)
         input.hostPointerChanged()
         assertEquals(Offset(.75f, .5f), input.displayedPointer)
+    }
+
+    @Test fun edgeTapKeepsItsTargetThroughDelayedHostFeedback() = runBlocking {
+        val fixture = Fixture(this, frame = Picture("video", 1, 640, 360, .75f, .25f,
+            clickReceipt = true, nativeCursor = true))
+        val input = fixture.input
+        val move = checkNotNull(input.beginGesture())
+        input.move(Offset(.4f, -.4f))
+        input.finishGesture(move, completed = true)
+        assertEquals(IntOffset(639, 0), input.displayedPointer?.pointerPixel(fixture.picture))
+
+        // Feedback from the adjacent pixel cannot confirm the edge target.
+        fixture.picture = fixture.picture.copy(pointerX = 638.9f / 640, pointerY = .5f / 360)
+        input.hostPointerChanged()
+        assertEquals(Offset(1f, 0f), input.pointer)
+
+        val tap = checkNotNull(input.beginGesture())
+        delay(700)
+        assertEquals(IntOffset(639, 0), input.displayedPointer?.pointerPixel(fixture.picture))
+        input.click(0)
+        val click = fixture.packets.last()
+        assertEquals("click", click.event)
+        assertEquals(1.0, click.fields.getDouble("x"), .0001)
+        assertEquals(0.0, click.fields.getDouble("y"), .0001)
+        input.finishGesture(tap, completed = true)
+        input.clickResult(2, true)
+
+        fixture.picture = fixture.picture.copy(pointerX = 639.5f / 640)
+        input.hostPointerChanged()
+        assertNull(input.pointer)
+        assertEquals(IntOffset(639, 0), input.displayedPointer?.pointerPixel(fixture.picture))
     }
 
     @Test fun unconfirmedPositionReturnsToTheHostCursor() = runBlocking {

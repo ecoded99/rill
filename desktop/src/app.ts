@@ -587,7 +587,7 @@ surface.onpointermove = event => {
     session?.input({ event: "button", ...point(event), button: event.button, down: (event.buttons & mask) !== 0 });
     return;
   }
-  session?.movePointer(point(event));
+  session?.movePointer(point(event), event.buttons !== 0);
 };
 surface.onpointerdown = event => {
   event.preventDefault();

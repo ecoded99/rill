@@ -355,7 +355,26 @@ async function monitorCases(page, topology) {
   await pause(850);
   assert.deepEqual(await pixel(point.x, point.y), before, "the previous display revision accepted input");
   const box = await page.locator("#surface").boundingBox();
-  await page.mouse.click(box.x + box.width * point.x, box.y + box.height * point.y);
+  await page.evaluate(() => {
+    const { control } = window.rillLabChannels;
+    window.rillLabDrag = [];
+    const send = control.send.bind(control);
+    control.send = data => {
+      const packet = JSON.parse(data);
+      if (packet.type === "input" && ["move", "button"].includes(packet.event)) window.rillLabDrag.push(packet);
+      send(data);
+    };
+  });
+  await page.mouse.move(box.x + box.width * point.x, box.y + box.height * point.y);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width + 2, box.y - 2);
+  await page.waitForFunction(() => window.rillLabDrag.some(packet => packet.event === "move"));
+  await page.mouse.up();
+  const drag = await page.evaluate(() => window.rillLabDrag);
+  assert.deepEqual(drag.map(packet => packet.event), ["button", "move", "button"]);
+  assert.equal(drag[0].down, true);
+  assert.equal(drag[2].down, false);
+  assert.deepEqual(drag.slice(1).map(({ x, y }) => [x, y]), [[1, 0], [1, 0]]);
   await page.waitForFunction(({ x, y }) => {
     const canvas = document.getElementById("patch-canvas");
     const [red, green] = canvas.getContext("2d").getImageData(

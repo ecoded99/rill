@@ -79,9 +79,8 @@ impl HeldInput {
         match action {
             Input::Move { x, y } => native::position(display, x, y),
             Input::Button { x, y, button, down } if button < 3 => {
-                let positioned = native::position_valid(display, x, y);
-                if (positioned || !down && self.buttons.contains(&button))
-                    && native::button(button, down)
+                if native::positioned_button(display, x, y, button, down)
+                    || !down && self.buttons.contains(&button) && native::button(button, false)
                 {
                     if down {
                         self.buttons.insert(button);
@@ -91,9 +90,7 @@ impl HeldInput {
                 }
             }
             Input::Scroll { x, y, dy } => {
-                if native::position_valid(display, x, y) {
-                    native::scroll(dy.clamp(-480, 480));
-                }
+                native::scroll(display, x, y, dy.clamp(-480, 480));
             }
             Input::Key { key, down } if (1..=254).contains(&key) => {
                 if native::key(key, down) {
@@ -189,13 +186,14 @@ mod native {
     };
 
     pub fn position(display: Geometry, x: f32, y: f32) {
-        position_valid(display, x, y);
+        if let Some(event) = position_event(display, x, y) {
+            send(event);
+        }
     }
 
-    pub fn position_valid(display: Geometry, x: f32, y: f32) -> bool {
-        absolute_position(display, x, y).is_some_and(|(x, y)| send(mouse_event(
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0, x, y,
-        )))
+    fn position_event(display: Geometry, x: f32, y: f32) -> Option<INPUT> {
+        let (x, y) = absolute_position(display, x, y)?;
+        Some(mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0, x, y))
     }
 
     fn absolute_position(display: Geometry, x: f32, y: f32) -> Option<(i32, i32)> {
@@ -218,16 +216,20 @@ mod native {
             }
             bounds
         };
-        if !on_monitor || width <= 1 || height <= 1 {
+        on_monitor.then_some(())?;
+        Some((absolute_axis(x, left, width)?, absolute_axis(y, top, height)?))
+    }
+
+    fn absolute_axis(pixel: i32, origin: i32, extent: i32) -> Option<i32> {
+        let offset = i64::from(pixel) - i64::from(origin);
+        let extent = i64::from(extent);
+        if !(0..extent).contains(&offset) {
             return None;
         }
-        let display_x = x - left;
-        let display_y = y - top;
-        let absolute_x =
-            (i64::from(display_x) * 65_535 / i64::from(width - 1)).clamp(0, 65_535) as i32;
-        let absolute_y =
-            (i64::from(display_y) * 65_535 / i64::from(height - 1)).clamp(0, 65_535) as i32;
-        Some((absolute_x, absolute_y))
+        // SendInput uses 65,536 steps. Aim inside the target pixel's bin so
+        // rounding cannot land on the neighboring pixel or monitor.
+        let normalized = (offset * 65_536 + 32_768) / extent;
+        (normalized * extent / 65_536 == offset).then_some(normalized as i32)
     }
 
     fn button_flags(button: u8, down: bool) -> MOUSE_EVENT_FLAGS {
@@ -243,9 +245,8 @@ mod native {
     }
 
     pub fn click(display: Geometry, x: f32, y: f32, button: u8) -> InputResult {
-        let Some((x, y)) = absolute_position(display, x, y) else { return InputResult::OutsideDisplay; };
-        let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        let input = [mouse_event(flags, 0, x, y), mouse_event(button_flags(button, true), 0, 0, 0),
+        let Some(position) = position_event(display, x, y) else { return InputResult::OutsideDisplay; };
+        let input = [position, mouse_event(button_flags(button, true), 0, 0, 0),
             mouse_event(button_flags(button, false), 0, 0, 0)];
         let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
         if sent == 2 { self::button(button, false); }
@@ -256,8 +257,18 @@ mod native {
         button < 3 && send(mouse_event(button_flags(button, down), 0, 0, 0))
     }
 
-    pub fn scroll(dy: i32) {
-        send(mouse_event(MOUSEEVENTF_WHEEL, dy as u32, 0, 0));
+    pub fn positioned_button(display: Geometry, x: f32, y: f32, button: u8, down: bool) -> bool {
+        send_positioned(display, x, y, mouse_event(button_flags(button, down), 0, 0, 0))
+    }
+
+    pub fn scroll(display: Geometry, x: f32, y: f32, dy: i32) {
+        send_positioned(display, x, y, mouse_event(MOUSEEVENTF_WHEEL, dy as u32, 0, 0));
+    }
+
+    fn send_positioned(display: Geometry, x: f32, y: f32, event: INPUT) -> bool {
+        position_event(display, x, y).is_some_and(|pos| unsafe {
+            SendInput(&[pos, event], size_of::<INPUT>() as i32) == 2
+        })
     }
 
     fn mouse_event(flags: MOUSE_EVENT_FLAGS, data: u32, x: i32, y: i32) -> INPUT {
@@ -325,6 +336,20 @@ mod native {
     fn send(input: INPUT) -> bool {
         unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
     }
+
+    #[test]
+    fn absolute_motion_targets_every_pixel_across_monitor_seams() {
+        for (origin, extent) in [(-2560, 6400), (-1440, 3600), (0, 1920), (0, 1)] {
+            for offset in 0..extent {
+                let pixel = origin + offset;
+                let input = absolute_axis(pixel, origin, extent).unwrap();
+                assert!((0..=65_535).contains(&input));
+                assert_eq!(i64::from(input) * i64::from(extent) / 65_536, i64::from(offset));
+            }
+            assert_eq!(absolute_axis(origin - 1, origin, extent), None);
+            assert_eq!(absolute_axis(origin + extent, origin, extent), None);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -341,14 +366,14 @@ fn text_limit_counts_windows_utf16_units() {
 mod native {
     use super::{Geometry, InputResult};
     pub fn position(_: Geometry, _: f32, _: f32) {}
-    pub fn position_valid(_: Geometry, _: f32, _: f32) -> bool {
+    pub fn positioned_button(_: Geometry, _: f32, _: f32, _: u8, _: bool) -> bool {
         false
     }
     pub fn click(_: Geometry, _: f32, _: f32, _: u8) -> InputResult { InputResult::WindowsRejected }
     pub fn button(_: u8, _: bool) -> bool {
         false
     }
-    pub fn scroll(_: i32) {}
+    pub fn scroll(_: Geometry, _: f32, _: f32, _: i32) {}
     pub fn text(_: &str) -> bool { false }
     pub fn key(_: u16, _: bool) -> bool {
         false
