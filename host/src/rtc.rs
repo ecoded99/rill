@@ -140,7 +140,7 @@ fn reliable_overflow_is_terminal_even_after_queue_drains() {
     gate.enqueue(&tx, Channel::Control, ClientMessage::Deactivate);
     assert!(gate.closed());
     assert!(rx.try_recv().is_ok());
-    gate.enqueue(&tx, Channel::Control, ClientMessage::Activate { serial: 2, independent_patches: true, fit_handoff: false });
+    gate.enqueue(&tx, Channel::Control, ClientMessage::Activate { serial: 2, independent_patches: true, fit_handoff: false, cursor_shape: false });
     assert!(rx.try_recv().is_err());
 }
 
@@ -184,6 +184,8 @@ enum ClientMessage {
         independent_patches: bool,
         #[serde(default)]
         fit_handoff: bool,
+        #[serde(default)]
+        cursor_shape: bool,
     },
     Deactivate,
     SelectDisplay { id: String },
@@ -729,6 +731,7 @@ fn zoom_motion_follows_the_visible_region() {
         damage: None,
         captured: started + Duration::from_millis(offset),
         cursor: None,
+        cursor_shape: None,
         activity: None,
         focused_window: None,
     };
@@ -758,6 +761,7 @@ fn video_encoder_input_fits_both_rendered_axes_and_the_link_profile() {
         captured: Instant::now(),
         focused_window: None,
         cursor: None,
+        cursor_shape: None,
         activity: None,
     };
     let mut rgba = Vec::new();
@@ -836,6 +840,7 @@ async fn run_peer(
     let mut last_content = None;
     let mut rgba = Vec::new();
     let mut last_cursor = None;
+    let mut sent_cursor_shape = None;
     let mut cursor_sample = None;
     let mut cursor_seq = 0u64;
     let mut next_cursor = signal;
@@ -858,6 +863,7 @@ async fn run_peer(
     let mut motion = ScreenMotion::default();
     let mut fast_fit_since = None::<Instant>;
     let mut supports_fit_handoff = false;
+    let mut supports_cursor_shape = false;
     let mut hold_video_until = None::<Instant>;
     let mut fit_handoff_failed = false;
     let mut profile = AdaptiveProfile::default();
@@ -887,7 +893,7 @@ async fn run_peer(
                     other => other,
                 };
                 match message {
-                    ClientMessage::Activate { serial, independent_patches, fit_handoff } if channel == Channel::Control => {
+                    ClientMessage::Activate { serial, independent_patches, fit_handoff, cursor_shape } if channel == Channel::Control => {
                         let accepted = rill.leases.lock().unwrap().activate(&device, &id, serial, &gate);
                         if accepted {
                             signal = Instant::now();
@@ -909,6 +915,8 @@ async fn run_peer(
                             patch_window = if independent_patches { 3 } else { 1 };
                             fast_fit_since = None;
                             supports_fit_handoff = fit_handoff;
+                            supports_cursor_shape = cursor_shape;
+                            sent_cursor_shape = None;
                             hold_video_until = None;
                             fit_handoff_failed = false;
                             send(&channels.control, json!({"type":"active","serial":serial}));
@@ -1287,6 +1295,7 @@ async fn run_peer(
                         "tile_cache":true,"detail_pipeline":true,"keep_view_lease":device.role == Role::View,
                         "compact_focus":device.role == Role::View || supports_fit_handoff, "text_input":true,
                         "ordered_drag":device.role == Role::Control,"click_receipt":device.role == Role::Control,
+                        "native_cursor":cfg!(windows) && !rill.synthetic,
                         "hold_video":hold_video,
                         "bitrate":bitrate, "rtt":feedback.rtt, "cursor":frame.cursor, "cursor_seq":cursor_seq,
                     }));
@@ -1294,7 +1303,11 @@ async fn run_peer(
                 }
                 let enhanced = detail_request.is_some_and(|r| r.cache && r.retain && r.pipeline);
                 let cursor_budget = (bitrate / 10).clamp(1_200, 16_000);
-                if enhanced && now >= next_cursor && frame.cursor != last_cursor && channels.fast.buffered_amount() < 512 {
+                if supports_cursor_shape && sent_cursor_shape != frame.cursor_shape
+                    && send(&channels.control, json!({"type":"cursor_shape", "shape":frame.cursor_shape.as_deref()})) {
+                    sent_cursor_shape = frame.cursor_shape.clone();
+                }
+                if (enhanced || supports_cursor_shape) && now >= next_cursor && frame.cursor != last_cursor && channels.fast.buffered_amount() < 512 {
                     let coord = |v: f32| (v.clamp(0.,1.) * 65534.).round() as u16;
                     let (x,y) = frame.cursor.map(|(x,y)| (coord(x),coord(y))).unwrap_or((65535,65535));
                     let mut packet = [0u8;16];

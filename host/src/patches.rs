@@ -1756,6 +1756,7 @@ mod tests {
                 damage: None,
                 captured: Instant::now(),
                 cursor: None,
+                cursor_shape: None,
                 activity: None,
                 focused_window: None,
             }),
@@ -2396,6 +2397,7 @@ mod tests {
             damage: None,
             captured: Instant::now(),
             cursor: None,
+            cursor_shape: None,
             activity: None,
             focused_window: None,
         });
@@ -2435,6 +2437,7 @@ mod tests {
             damage: None,
             captured,
             cursor: None,
+            cursor_shape: None,
             activity: None,
             focused_window: None,
         });
@@ -2491,6 +2494,7 @@ mod tests {
             damage: None,
             captured: Instant::now() - Duration::from_secs(1),
             cursor: Some((0.12, 0.22)),
+            cursor_shape: None,
             activity: None,
             focused_window: Some(Region {
                 left: 0.5,
@@ -2568,6 +2572,7 @@ mod tests {
                 damage: None,
                 captured: Instant::now(),
                 cursor: None,
+                cursor_shape: None,
                 activity: None,
                 focused_window: Some(Region {
                     left: 0.,
@@ -2691,6 +2696,7 @@ mod tests {
             damage: None,
             captured: Instant::now(),
             cursor: None,
+            cursor_shape: None,
             activity: None,
             focused_window: None,
         });
@@ -2735,6 +2741,7 @@ mod tests {
             geometry: frame.geometry,
             captured: Instant::now(),
             cursor: None,
+            cursor_shape: None,
             activity: None,
             focused_window: None,
         });
@@ -2774,6 +2781,7 @@ mod tests {
                 damage: None,
                 captured: Instant::now(),
                 cursor: None,
+                cursor_shape: None,
                 activity: None,
                 focused_window: None,
             })
@@ -2849,6 +2857,7 @@ mod tests {
                 damage: None,
                 captured: capture + Duration::from_millis(offset),
                 cursor: None,
+                cursor_shape: None,
                 activity: None,
                 focused_window: None,
             })

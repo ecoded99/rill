@@ -227,6 +227,7 @@ mod tests {
             }),
             captured: Instant::now(),
             cursor: None,
+            cursor_shape: None,
             activity: None,
             focused_window: None,
             pixels: image.clone().into(),

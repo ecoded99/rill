@@ -2,6 +2,8 @@ mod access;
 #[cfg(windows)]
 pub mod boot;
 #[cfg(windows)]
+mod cursor;
+#[cfg(windows)]
 mod duplication;
 mod input;
 mod movement;

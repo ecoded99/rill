@@ -16,12 +16,15 @@ import org.junit.Test
 class RemoteInputTest {
     private data class Packet(val event: String, val fields: JSONObject, val orderedMove: Boolean = false)
 
-    private class Fixture(scope: CoroutineScope, confirmedClicks: Boolean = false) {
+    private class Fixture(scope: CoroutineScope, confirmedClicks: Boolean = false,
+                          frame: Picture = Picture("video", 1, 640, 360, clickReceipt = confirmedClicks)) {
         var ready = true
         val packets = mutableListOf<Packet>()
-        val input = RemoteInput(scope, { ready }, { Picture("video", 1, 640, 360, clickReceipt = confirmedClicks) },
+        val sentText = mutableListOf<String>()
+        val input = RemoteInput(scope, { ready }, { frame },
             { event, fields -> packets.add(Packet(event, fields)) },
-            { fields, ordered -> packets.add(Packet("move", fields, ordered)) }, { null }, clock = { 0L },
+            { fields, ordered -> packets.add(Packet("move", fields, ordered)) },
+            { sentText.add(it); 3 }, clock = { 0L },
             sendClick = { packets.add(Packet("click", it)); 2 })
 
         init {
@@ -29,6 +32,30 @@ class RemoteInputTest {
             input.setWindowActive(true)
             input.setWindowFocus(true)
         }
+    }
+
+    @Test fun tapUsesTheWindowsCursorDisplayedToTheViewer() = runBlocking {
+        val fixture = Fixture(this, frame = Picture("video", 1, 640, 360, .2f, .4f,
+            clickReceipt = true, nativeCursor = true))
+        val input = fixture.input
+        input.move(Offset(.3f, .1f))
+        input.click(0)
+        val click = fixture.packets.last()
+        assertEquals("click", click.event)
+        assertEquals(.2, click.fields.getDouble("x"), .0001)
+        assertEquals(.4, click.fields.getDouble("y"), .0001)
+        input.clickResult(2, true)
+    }
+
+    @Test fun remoteEnterWaitsForTheTextDraftReceipt() = runBlocking {
+        val fixture = Fixture(this, frame = Picture("video", 1, 640, 360, textInput = true))
+        fixture.input.changeKeyboard(true)
+        assertTrue(fixture.input.sendDraft("Example text"))
+        fixture.input.navigationKey(13)
+        assertEquals(listOf("Example text"), fixture.sentText)
+        assertTrue(fixture.packets.isEmpty())
+        fixture.input.keyboard.textResult(3, true)
+        assertEquals(listOf(true, false), fixture.packets.map { it.fields.getBoolean("down") })
     }
 
     @Test fun tapUsesPointerCoordinatesAfterReleaseAndReportsRejectedClick() = runBlocking {

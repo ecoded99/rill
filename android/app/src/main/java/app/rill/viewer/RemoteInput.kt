@@ -33,6 +33,7 @@ internal class RemoteInput(
         private set
     var pointer by mutableStateOf<Offset?>(null)
         private set
+    private var lastLocalMove = 0L
     private var nextMove = 0L
     private var moveDirty = false
     private var pendingMove: Job? = null
@@ -49,7 +50,7 @@ internal class RemoteInput(
     private val heldKeys = mutableSetOf<Int>()
     var keyboardOpen by mutableStateOf(false)
         private set
-    var imeView: RemoteImeView? = null
+    var editingText = false
     val keyboard = RemoteKeyQueue(
         sendText = { if (canSend()) sendText(it) else null },
         sendKey = { code, down -> canSend() && send("key", JSONObject().put("key", code).put("down", down)) },
@@ -57,13 +58,18 @@ internal class RemoteInput(
     )
 
     fun changeKeyboard(open: Boolean) {
-        if (!open && keyboardOpen) imeView?.dismiss()
+        if (!open) editingText = false
         keyboardOpen = open
     }
 
     fun navigationKey(code: Int) {
-        imeView?.finishComposition()
         keyboard.stroke(code)
+    }
+
+    fun sendDraft(text: String): Boolean {
+        if (!canSend() || picture()?.textInput != true || text.isEmpty()) return false
+        keyboard.commit(text)
+        return true
     }
 
     fun changeTouchpad(enabled: Boolean) {
@@ -126,13 +132,19 @@ internal class RemoteInput(
         }
     }
 
-    private fun position(): Offset {
-        pointer?.let { return it }
+    private fun hostPointer(): Offset? {
         val frame = picture()
-        return Offset(frame?.pointerX ?: .5f, frame?.pointerY ?: .5f)
+        val x = frame?.pointerX ?: return null
+        val y = frame.pointerY ?: return null
+        return Offset(x, y).takeIf { x in 0f..1f && y in 0f..1f }
     }
 
-    private fun coordinates() = JSONObject().put("x", position().x.toDouble()).put("y", position().y.toDouble())
+    private fun position(): Offset {
+        if (dragging || clock() - lastLocalMove < 500) pointer?.let { return it }
+        return hostPointer() ?: Offset(.5f, .5f)
+    }
+
+    private fun coordinates(point: Offset = position()) = JSONObject().put("x", point.x.toDouble()).put("y", point.y.toDouble())
 
     fun move(delta: Offset): Offset? {
         if (!canSend()) return null
@@ -140,6 +152,7 @@ internal class RemoteInput(
         val next = Offset((point.x + delta.x).coerceIn(0f, 1f), (point.y + delta.y).coerceIn(0f, 1f))
         if (next == point) return next
         pointer = next
+        lastLocalMove = clock()
         moveDirty = true
         val wait = nextMove - clock()
         if (wait <= 0) {
@@ -159,7 +172,7 @@ internal class RemoteInput(
         discardMove()
         if (!dirty || !canSend()) return
         nextMove = clock() + 32
-        moveDirty = !sendMove(coordinates(), dragging)
+        moveDirty = !sendMove(coordinates(pointer ?: position()), dragging)
     }
 
     private fun discardMove() {
@@ -168,7 +181,8 @@ internal class RemoteInput(
         moveDirty = false
     }
 
-    private fun button(button: Int, down: Boolean) = send("button", coordinates().put("button", button).put("down", down))
+    private fun button(button: Int, down: Boolean, where: Offset = position()) =
+        send("button", coordinates(where).put("button", button).put("down", down))
 
     fun click(button: Int) {
         if (dragging) {
@@ -179,11 +193,17 @@ internal class RemoteInput(
             reportClickFailure("Wait for a live picture before clicking.")
             return
         }
+        val actual = hostPointer()
+        if (actual == null && picture()?.nativeCursor == true) {
+            reportClickFailure("Move the pointer onto the shared display before clicking.")
+            return
+        }
+        val where = actual ?: position()
         discardMove()
         if (picture()?.clickReceipt == true) {
             clickNotice?.cancel()
             clickMessage = null
-            pendingClick = sendClick(coordinates().put("button", button))
+            pendingClick = sendClick(coordinates(where).put("button", button))
             if (pendingClick == null) reportClickFailure("Couldn’t send the click to Windows.")
             else clickNotice = scope.launch {
                 delay(4_000)
@@ -192,8 +212,8 @@ internal class RemoteInput(
             }
             return
         }
-        if (!button(button, true)) reportClickFailure("Couldn’t send the click to Windows.")
-        else if (!button(button, false)) {
+        if (!button(button, true, where)) reportClickFailure("Couldn’t send the click to Windows.")
+        else if (!button(button, false, where)) {
             release()
             reportClickFailure("Couldn’t send the click to Windows.")
         }
@@ -254,7 +274,7 @@ internal class RemoteInput(
     fun hardwareKey(event: KeyEvent): Boolean {
         if (!touchpad && !keyboardOpen && heldKeys.isEmpty()) return false
         val code = windowsKey(event.keyCode) ?: return false
-        if (keyboardOpen && imeView?.handleComposingKey(event) == true) return true
+        if (editingText && (event.action != KeyEvent.ACTION_UP || code !in heldKeys)) return false
         return when (event.action) {
             KeyEvent.ACTION_DOWN -> if (canSend() && keyboard.key(code, true)) { heldKeys.add(code); true } else false
             KeyEvent.ACTION_UP -> if (heldKeys.remove(code)) { keyboard.key(code, false); true } else false

@@ -53,8 +53,29 @@ data class Picture(
     val holdVideo: Boolean = false,
     val orderedDrag: Boolean = false,
     val clickReceipt: Boolean = false,
+    val nativeCursor: Boolean = false,
+    val cursorShape: RemoteCursorShape? = null,
 ) {
     internal val source get() = PictureSource(display, sourceWidth, sourceHeight)
+}
+
+data class RemoteCursorShape(val bitmap: Bitmap, val hotspotX: Int, val hotspotY: Int) {
+    companion object {
+        internal fun decode(shape: JSONObject?): RemoteCursorShape? {
+            if (shape == null) return null
+            val webp = shape.optString("webp")
+            if (webp.length !in 1..8192) return null
+            val bytes = runCatching { java.util.Base64.getDecoder().decode(webp) }.getOrNull() ?: return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outMimeType != "image/webp" || bounds.outWidth !in 1..128 || bounds.outHeight !in 1..128) return null
+            val x = shape.optInt("x", -1)
+            val y = shape.optInt("y", -1)
+            if (x !in 0 until bounds.outWidth || y !in 0 until bounds.outHeight) return null
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            return RemoteCursorShape(bitmap, x, y)
+        }
+    }
 }
 
 internal data class PictureSource(val display: String?, val width: Int, val height: Int)
@@ -147,6 +168,7 @@ internal class Session(
     private var stripRequest = 0
     private var stripBase = 0
     private var cursorSequence = -1L
+    private var cursorShape: RemoteCursorShape? = null
     private var focusUpdate: Job? = null
     private var sentViewport = -1
     private var activated = false
@@ -428,6 +450,7 @@ internal class Session(
         overviewId = 0
         baseId = 0
         cursorSequence = -1
+        cursorShape = null
         patchIds.clear()
         clearDetail(keepDisplayed = true)
         wins = 0
@@ -438,6 +461,7 @@ internal class Session(
             listener.track(path.track)
             val activate = message("activate").put("serial", ++serial).put("independent_patches", true)
                 .put("fit_handoff", true)
+                .put("cursor_shape", true)
             focusUpdate = scope.launch {
                 // Both messages share the reliable channel. A congested uplink can
                 // reject a local send before WebRTC has queued it for delivery.
@@ -463,6 +487,13 @@ internal class Session(
                 if (picture?.generation == data.optInt("generation") && newCursor(data)) {
                     val pointer = data.optJSONArray("cursor")
                     val updated = picture.copy(pointerX = pointer?.optDouble(0)?.toFloat(), pointerY = pointer?.optDouble(1)?.toFloat())
+                    current = updated
+                    listener.picture(updated)
+                }
+            }
+            "cursor_shape" -> if (path == active) {
+                cursorShape = RemoteCursorShape.decode(data.optJSONObject("shape"))
+                current?.copy(cursorShape = cursorShape)?.let { updated ->
                     current = updated
                     listener.picture(updated)
                 }
@@ -531,7 +562,8 @@ internal class Session(
                     source.width, source.height,
                     inputRevision = data.optInt("revision"), textInput = data.optBoolean("text_input"),
                     display = display, holdVideo = holdVideo, orderedDrag = data.optBoolean("ordered_drag"),
-                    clickReceipt = data.optBoolean("click_receipt"))
+                    clickReceipt = data.optBoolean("click_receipt"), nativeCursor = data.optBoolean("native_cursor"),
+                    cursorShape = cursorShape)
                 current = picture
                 if (newGeneration || previous?.mode != mode) refreshStatsMode()
                 listener.picture(picture)
