@@ -76,8 +76,9 @@ use windows_sys::Win32::{
         },
         RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
         StationsAndDesktops::{
-            CloseDesktop, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS, GetThreadDesktop,
-            OpenInputDesktop, SetThreadDesktop,
+            CloseDesktop, DESKTOP_JOURNALPLAYBACK, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
+            GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
+            UOI_NAME,
         },
         Threading::{
             CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
@@ -1138,17 +1139,28 @@ fn on_active_desktop<T>(apply: impl FnOnce() -> T) -> Result<T> {
         if current.is_null() {
             return Err(io::Error::last_os_error()).context("get the input thread desktop");
         }
-        let input = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
+        // SendInput checks the rights on the desktop the input thread is attached to.
+        let input = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_JOURNALPLAYBACK);
         if input.is_null() {
             return Err(io::Error::last_os_error()).context("open the active Windows desktop");
         }
-        let result = if SetThreadDesktop(input) != 0 {
+        let result = (|| {
+            let mut name = [0u16; 256];
+            let mut needed = 0;
+            if GetUserObjectInformationW(input, UOI_NAME, name.as_mut_ptr().cast(),
+                size_of_val(&name) as u32, &mut needed) == 0 {
+                return Err(io::Error::last_os_error()).context("read the active Windows desktop name");
+            }
+            let name = name.split(|&unit| unit == 0).next().unwrap_or_default();
+            ensure!(String::from_utf16_lossy(name).eq_ignore_ascii_case("Default"),
+                "the signed-in Windows desktop is not active");
+            if SetThreadDesktop(input) == 0 {
+                return Err(io::Error::last_os_error()).context("attach to the active Windows desktop");
+            }
             let result = apply();
             SetThreadDesktop(current);
             Ok(result)
-        } else {
-            Err(io::Error::last_os_error()).context("attach to the active Windows desktop")
-        };
+        })();
         CloseDesktop(input);
         result
     }

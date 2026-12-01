@@ -3,13 +3,47 @@
   nsExec::ExecToStack '"$INSTDIR\rill-host.exe" --stop-services'
   Pop $0
   Pop $1
-  StrCmp $0 "0" done_stop
+  StrCmp $0 "0" wait_for_host
   MessageBox MB_OK|MB_ICONSTOP "Windows could not stop Rill before the upgrade. $1"
+  Abort
+  wait_for_host:
+  ; The SCM can report Stopped before Windows releases the executable image.
+  StrCpy $2 30
+  check_host_file:
+  ClearErrors
+  FileOpen $3 "$INSTDIR\rill-host.exe" a
+  IfErrors host_busy
+  FileClose $3
+  Goto done_stop
+  host_busy:
+  Sleep 100
+  IntOp $2 $2 - 1
+  IntCmp $2 0 0 0 check_host_file
+  nsExec::Exec '"$INSTDIR\rill-host.exe" --install-services'
+  Pop $0
+  SetErrorLevel 1
+  IfSilent +2
+  MessageBox MB_OK|MB_ICONSTOP "Windows is still using the Rill host executable. The Rill host was not updated."
   Abort
   done_stop:
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  nsExec::ExecToStack '"$INSTDIR\rill-host.exe" --version'
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" 0 unexpected_host
+  StrCmp $1 "rill-host ${VERSION}$\n" correct_host
+  StrCmp $1 "rill-host ${VERSION}$\r$\n" correct_host
+  StrCmp $1 "rill-host ${VERSION}" correct_host
+  unexpected_host:
+  nsExec::Exec '"$INSTDIR\rill-host.exe" --install-services'
+  Pop $0
+  SetErrorLevel 1
+  IfSilent +2
+  MessageBox MB_OK|MB_ICONSTOP "The installer did not install Rill host ${VERSION}."
+  Abort
+  correct_host:
   nsExec::ExecToStack '"$INSTDIR\rill-host.exe" --install-services'
   Pop $0
   Pop $1
