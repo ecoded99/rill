@@ -1,9 +1,21 @@
 !macro NSIS_HOOK_PREINSTALL
+  ${GetOptions} $CMDLINE "/RILLBACKGROUND" $0
+  IfErrors stop_services
+  ClearErrors
+  FileOpen $3 "$INSTDIR\rill-desktop.exe" a
+  IfErrors background_busy
+  FileClose $3
+  Goto stop_services
+  background_busy:
+  SetErrorLevel 1
+  Abort
+  stop_services:
   IfFileExists "$INSTDIR\rill-host.exe" 0 done_stop
   nsExec::ExecToStack '"$INSTDIR\rill-host.exe" --stop-services'
   Pop $0
   Pop $1
   StrCmp $0 "0" wait_for_host
+  IfSilent +2
   MessageBox MB_OK|MB_ICONSTOP "Windows could not stop Rill before the upgrade. $1"
   Abort
   wait_for_host:
@@ -48,6 +60,8 @@
   Pop $0
   Pop $1
   StrCmp $0 "0" done_install
+  SetErrorLevel 1
+  IfSilent +2
   MessageBox MB_OK|MB_ICONEXCLAMATION "Windows could not start Rill's system services. Open Rill to share the signed-in desktop. $1"
   done_install:
 !macroend
@@ -61,4 +75,5 @@
   MessageBox MB_OK|MB_ICONSTOP "Windows could not remove the Rill services. $1"
   Abort
   done_remove:
+  Delete "$INSTDIR\.rill-update.exe"
 !macroend

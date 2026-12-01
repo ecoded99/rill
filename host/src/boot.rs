@@ -274,7 +274,11 @@ pub fn install() -> Result<()> {
     let owner = current_user()?;
     let folder = system_data()?;
     create_service_folder(&folder)?;
-    replace(&folder.join("owner.sid"), owner.as_bytes())?;
+    let owner_file = folder.join("owner.sid");
+    // Automatic installers run as LocalSystem. Keep the existing desktop operator.
+    if owner != "S-1-5-18" || !owner_file.try_exists()? {
+        replace(&owner_file, owner.as_bytes())?;
+    }
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -600,6 +604,7 @@ impl Drop for OwnedHandle {
 }
 
 fn broker(stop: Arc<AtomicBool>) -> Result<()> {
+    crate::updates::start(stop.clone());
     let mut process: Option<(u32, OwnedHandle)> = None;
     let mut last_problem = None;
     while !stop.load(Ordering::Acquire) {
@@ -668,6 +673,11 @@ fn report_local_event(source: &str, level: u16, message: &[u16]) {
             DeregisterEventSource(source);
         }
     }
+}
+
+pub(crate) fn report_update(message: &str, failed: bool) {
+    let level = if failed { EVENTLOG_WARNING_TYPE } else { EVENTLOG_INFORMATION_TYPE };
+    report_local_event(BROKER, level, &wide(format!("Rill update: {message}")));
 }
 
 fn record_capture_state(last: &mut Option<String>, level: u16, state: String) {
