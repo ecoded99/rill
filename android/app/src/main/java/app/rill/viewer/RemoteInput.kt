@@ -16,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import kotlin.math.abs
 
 internal class RemoteInput(
     private val scope: CoroutineScope,
@@ -33,7 +34,9 @@ internal class RemoteInput(
         private set
     var pointer by mutableStateOf<Offset?>(null)
         private set
-    private var lastLocalMove = 0L
+    val displayedPointer get() = pointer ?: hostPointer()
+    private var pointerSettle: Job? = null
+    private var gestureMoved = false
     private var nextMove = 0L
     private var moveDirty = false
     private var pendingMove: Job? = null
@@ -74,7 +77,10 @@ internal class RemoteInput(
 
     fun changeTouchpad(enabled: Boolean) {
         if (enabled == touchpad) return
-        if (!enabled) release()
+        if (!enabled) {
+            release()
+            resetPointer()
+        }
         touchpad = enabled
     }
 
@@ -125,11 +131,16 @@ internal class RemoteInput(
         if (!completed) {
             discardMove()
             if (dragging) release()
+            else if (gestureMoved) settlePointer()
         } else if (dragEpoch == epoch) {
             endDrag()
-        } else {
-            flushMove()
+        } else if (gestureMoved) {
+            // A final reliable move keeps a dropped fast packet from leaving the
+            // real cursor behind after the finger lifts.
+            flushMove(ordered = true, force = !hostAtPointer())
+            if (!dragging) settlePointer()
         }
+        gestureMoved = false
     }
 
     private fun hostPointer(): Offset? {
@@ -139,9 +150,38 @@ internal class RemoteInput(
         return Offset(x, y).takeIf { x in 0f..1f && y in 0f..1f }
     }
 
-    private fun position(): Offset {
-        if (dragging || clock() - lastLocalMove < 500) pointer?.let { return it }
-        return hostPointer() ?: Offset(.5f, .5f)
+    private fun position() = displayedPointer ?: Offset(.5f, .5f)
+
+    private fun hostAtPointer(): Boolean {
+        val local = pointer ?: return true
+        val actual = hostPointer() ?: return false
+        val frame = picture() ?: return false
+        return abs(actual.x - local.x) * frame.sourceWidth <= 1f &&
+            abs(actual.y - local.y) * frame.sourceHeight <= 1f
+    }
+
+    fun hostPointerChanged() {
+        if (pointerSettle != null && hostAtPointer()) resetPointer()
+    }
+
+    private fun settlePointer() {
+        pointerSettle?.cancel()
+        if (pointer == null || hostAtPointer()) {
+            resetPointer()
+            return
+        }
+        pointerSettle = scope.launch {
+            delay(650)
+            val start = pointer
+            if (start != null) repeat(5) { step ->
+                delay(16)
+                val actual = hostPointer() ?: return@repeat
+                val fraction = (step + 1) / 5f
+                pointer = start + (actual - start) * fraction
+            }
+            pointer = null
+            pointerSettle = null
+        }
     }
 
     private fun coordinates(point: Offset = position()) = JSONObject().put("x", point.x.toDouble()).put("y", point.y.toDouble())
@@ -151,8 +191,10 @@ internal class RemoteInput(
         val point = position()
         val next = Offset((point.x + delta.x).coerceIn(0f, 1f), (point.y + delta.y).coerceIn(0f, 1f))
         if (next == point) return next
+        pointerSettle?.cancel()
+        pointerSettle = null
         pointer = next
-        lastLocalMove = clock()
+        gestureMoved = true
         moveDirty = true
         val wait = nextMove - clock()
         if (wait <= 0) {
@@ -167,12 +209,12 @@ internal class RemoteInput(
         return next
     }
 
-    private fun flushMove() {
-        val dirty = moveDirty
+    private fun flushMove(ordered: Boolean = dragging, force: Boolean = false) {
+        val dirty = moveDirty || force
         discardMove()
         if (!dirty || !canSend()) return
         nextMove = clock() + 32
-        moveDirty = !sendMove(coordinates(pointer ?: position()), dragging)
+        moveDirty = !sendMove(coordinates(), ordered)
     }
 
     private fun discardMove() {
@@ -193,13 +235,15 @@ internal class RemoteInput(
             reportClickFailure("Wait for a live picture before clicking.")
             return
         }
-        val actual = hostPointer()
-        if (actual == null && picture()?.nativeCursor == true) {
+        val visible = displayedPointer
+        if (visible == null && picture()?.nativeCursor == true) {
             reportClickFailure("Move the pointer onto the shared display before clicking.")
             return
         }
-        val where = actual ?: position()
+        val where = visible ?: position()
         discardMove()
+        gestureMoved = false
+        settlePointer()
         if (picture()?.clickReceipt == true) {
             clickNotice?.cancel()
             clickMessage = null
@@ -246,7 +290,11 @@ internal class RemoteInput(
         if (canSend() && !dragging) {
             discardMove()
             dragging = button(0, true)
-            if (dragging) dragEpoch = epoch
+            if (dragging) {
+                pointerSettle?.cancel()
+                pointerSettle = null
+                dragEpoch = epoch
+            }
         }
         return dragging
     }
@@ -262,6 +310,7 @@ internal class RemoteInput(
         if (!canSend() || !button(0, false)) release()
         dragging = false
         dragEpoch = null
+        settlePointer()
     }
 
     fun scroll(delta: Int) {
@@ -291,17 +340,21 @@ internal class RemoteInput(
     }
 
     fun resetPointer() {
+        pointerSettle?.cancel()
+        pointerSettle = null
         pointer = null
     }
 
     private fun releaseControls() {
         gestureEpoch++
+        gestureMoved = false
         discardMove()
         send("release", JSONObject())
         dragging = false
         dragEpoch = null
         nextMove = 0
         heldKeys.clear()
+        settlePointer()
     }
 }
 
