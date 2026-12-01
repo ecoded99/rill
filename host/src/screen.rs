@@ -186,6 +186,7 @@ pub(crate) struct CursorShape {
 
 pub struct Frame {
     pub geometry: Geometry,
+    pub(crate) console_desktop: Option<Arc<[u16]>>,
     pub pixels: Arc<RgbImage>,
     pub damage: Option<Damage>,
     pub captured: Instant,
@@ -287,16 +288,26 @@ pub struct Screen {
 }
 
 impl Screen {
+    #[cfg(all(windows, test))]
     pub fn start(synthetic: bool) -> Self {
         Self::start_backend(synthetic, false)
     }
 
     pub fn start_backend(synthetic: bool, service: bool) -> Self {
+        Self::start_capture(synthetic, service, false)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn start_console() -> Self {
+        Self::start_capture(false, false, true)
+    }
+
+    fn start_capture(synthetic: bool, service: bool, console: bool) -> Self {
         let (frames_tx, frames) = watch::channel(None);
         let (displays_tx, displays) = watch::channel(Vec::new());
         let selected = Arc::new(AtomicU64::new(AUTO_DISPLAY));
         let viewers = Arc::new(AtomicUsize::new(0));
-        let input_paused = Arc::new(AtomicBool::new(false));
+        let input_paused = Arc::new(AtomicBool::new(console || service));
         #[cfg(windows)]
         let paused = input_paused.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -332,7 +343,7 @@ impl Screen {
                         current,
                     );
                 } else {
-                    desktop(frames_tx, displays_tx, cancelled, receivers, current);
+                    desktop(frames_tx, displays_tx, cancelled, receivers, current, console);
                 }
             })
             .expect("screen capture thread");
@@ -517,6 +528,7 @@ fn synthetic_screen(
                 damage: None,
                 captured: Instant::now(),
                 cursor: geometry.relative_position((position + 50) as i32, 173),
+                console_desktop: None,
                 cursor_shape: None,
                 activity: None,
                 focused_window: None,
@@ -596,6 +608,7 @@ fn still_image_screen(
                     pixels: pixels.clone(),
                     captured: Instant::now(),
                     cursor: None,
+                    console_desktop: None,
                     cursor_shape: None,
                     activity: None,
                     focused_window: Some(Region {
@@ -625,6 +638,7 @@ fn still_image_screen(
 #[cfg(windows)]
 mod windows_capture {
     use super::*;
+    use p256::elliptic_curve::rand_core::{OsRng, RngCore};
     use libwebrtc::desktop_capturer::{
         CaptureSource, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions,
     };
@@ -786,11 +800,31 @@ mod windows_capture {
         stop: Arc<AtomicBool>,
         viewers: Arc<AtomicUsize>,
         selected: Arc<AtomicU64>,
+        console: bool,
     ) {
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-        let mut revision = 0u32;
+        // Avoid reusing a capture revision when the console helper restarts.
+        let mut revision = if console { OsRng.next_u32() } else { 0 };
         let mut pointer = crate::cursor::CursorSampler::default();
         while !stop.load(Ordering::Acquire) {
+            let input_desktop = if console {
+                match crate::boot::InputDesktop::open() {
+                    Ok(desktop) if desktop.is_active() => Some(desktop),
+                    _ => {
+                        thread::sleep(Duration::from_millis(140));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let _attachment = match input_desktop.as_ref().map(|desktop| desktop.attach()).transpose() {
+                Ok(attachment) => attachment,
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(140));
+                    continue;
+                }
+            };
             let topology = physical_monitors();
             let Some(probe) = webrtc_capturer() else {
                 publish_displays(&displays, Vec::new());
@@ -881,6 +915,10 @@ mod windows_capture {
             let mut next_topology = Instant::now();
             let mut last_success = Instant::now();
             while !stop.load(Ordering::Acquire) && selected.load(Ordering::Acquire) == requested {
+                if input_desktop.as_ref().is_some_and(|desktop| !desktop.is_active()) {
+                    // Reopen capture on the new desktop, with a new input revision.
+                    break;
+                }
                 if Instant::now() >= next_topology {
                     if physical_monitors() != topology {
                         break;
@@ -928,8 +966,12 @@ mod windows_capture {
                     last_success = Instant::now();
                     let (cursor, cursor_shape) = pointer.sample(geometry);
                     let focused_window = local_focus(geometry);
+                    if input_desktop.as_ref().is_some_and(|desktop| !desktop.is_active()) {
+                        break;
+                    }
                     frames.send_replace(Some(Arc::new(Frame {
                         geometry,
+                        console_desktop: input_desktop.as_ref().map(|desktop| desktop.name.clone()),
                         pixels,
                         damage,
                         captured: Instant::now(),
@@ -977,6 +1019,7 @@ fn desktop(
     _stop: Arc<AtomicBool>,
     _viewers: Arc<AtomicUsize>,
     _selected: Arc<AtomicU64>,
+    _console: bool,
 ) {
 }
 

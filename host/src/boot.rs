@@ -78,7 +78,7 @@ use windows_sys::Win32::{
         StationsAndDesktops::{
             CloseDesktop, DESKTOP_JOURNALPLAYBACK, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
             GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop,
-            UOI_NAME,
+            UOI_IO, UOI_NAME,
         },
         Threading::{
             CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
@@ -758,7 +758,9 @@ fn launch_console(session: u32) -> Result<OwnedHandle> {
     let executable = std::env::current_exe().context("locate the installed broker executable")?;
     let path = wide(executable.as_os_str());
     let mut arguments = wide(format!("\"{}\" --console-helper", executable.display()));
-    let mut desktop = wide(r"WinSta0\Default");
+    // Winlogon exists before any user has signed in. Worker threads attach to
+    // whichever desktop Windows is currently displaying.
+    let mut desktop = wide(r"WinSta0\Winlogon");
     let primary = console_token(session)?;
     unsafe {
         let mut startup = STARTUPINFOW {
@@ -863,6 +865,7 @@ mod tests {
             damage: None,
             captured: Instant::now(),
             cursor: None,
+            console_desktop: None,
             cursor_shape: None,
             activity: None,
             focused_window: None,
@@ -874,6 +877,29 @@ mod tests {
         assert!(!keep_frame_during_poll_gap(Some(&frame), true, 7, 7, false));
         let expired = Frame { captured: Instant::now() - Duration::from_secs(1), ..frame };
         assert!(!keep_frame_during_poll_gap(Some(&expired), true, 7, 7, true));
+    }
+
+    #[test]
+    fn console_input_requires_a_frame_from_the_current_desktop() {
+        let default: Arc<[u16]> = "Default".encode_utf16().collect();
+        let winlogon: Arc<[u16]> = "Winlogon".encode_utf16().collect();
+        let display = Geometry { left: 0, top: 0, width: 2, height: 2, revision: 1, source: 7 };
+        let frame = Frame {
+            geometry: display,
+            console_desktop: Some(winlogon.clone()),
+            pixels: Arc::new(image::RgbImage::new(2, 2)),
+            damage: None,
+            captured: Instant::now(),
+            cursor: None,
+            cursor_shape: None,
+            activity: None,
+            focused_window: None,
+        };
+        assert_eq!(validate_console_input(Some(&frame), display, &winlogon), Ok(()));
+        assert_eq!(validate_console_input(Some(&frame), display, &default), Err(InputResult::DisplayChanged));
+        let previous = Geometry { revision: 0, ..display };
+        assert_eq!(validate_console_input(Some(&frame), previous, &winlogon), Err(InputResult::DisplayChanged));
+        assert_eq!(validate_console_input(None, display, &winlogon), Err(InputResult::CaptureUnavailable));
     }
 
     #[test]
@@ -1012,7 +1038,7 @@ pub fn run_console_helper() -> Result<()> {
             "the console helper requires the installed system broker"
         );
     }
-    let screen = Arc::new(Screen::start(false));
+    let screen = Arc::new(Screen::start_console());
     let input_screen = screen.clone();
     thread::spawn(move || serve_input(input_screen));
     let acl = helper_pipe_acl();
@@ -1044,7 +1070,11 @@ fn serve_frames(pipe: &mut File, screen: &Screen) -> Result<()> {
         if !next.on {
             desktop_checked = None;
         } else if desktop_checked.is_none_or(|checked: Instant| checked.elapsed() >= Duration::from_millis(250)) {
-            screen.input_paused.store(!signed_in_desktop_active(), Ordering::Relaxed);
+            let ready = InputDesktop::open().is_ok_and(|desktop| {
+                screen.current().is_some_and(|frame| desktop.matches_frame(&frame))
+                    && desktop.is_active()
+            });
+            screen.input_paused.store(!ready, Ordering::Relaxed);
             desktop_checked = Some(Instant::now());
         }
         let (reply, payload) = display_reply(screen, next.on, next.known_image);
@@ -1071,7 +1101,7 @@ fn display_reply(
     let metadata = DisplayReply {
         displays: screen.displays.borrow().clone(),
         requested: Some(screen.selected.load(Ordering::Acquire)),
-        input_paused: screen.input_paused.load(Ordering::Relaxed),
+        input_paused: screen.input_paused.load(Ordering::Relaxed) || (active && frame.is_none()),
         image: frame.as_ref().map(|frame| ImageInfo {
             reused,
             damage: frame.damage.clone(),
@@ -1100,16 +1130,13 @@ fn serve_input(screen: Arc<Screen>) {
         let mut release_pending = false;
         while let Ok(message) = read_message::<InputDelivery>(&mut pipe) {
             let confirmed = matches!(&message, InputDelivery::Text { .. } | InputDelivery::Click { .. });
-            let current = || screen.current().filter(|frame| frame.captured.elapsed() < Duration::from_secs(1));
-            let validate = |display| match current() {
-                Some(frame) if frame.geometry == display => Ok(()),
-                Some(_) => Err(InputResult::DisplayChanged),
-                None => Err(InputResult::CaptureUnavailable),
-            };
-            let result = on_active_desktop(|| {
+            let result = with_input_desktop(|desktop| {
                 if std::mem::take(&mut release_pending) {
                     held.release();
                 }
+                let validate = |display| {
+                    validate_console_input(screen.current().as_deref(), display, &desktop.name)
+                };
                 match message {
                     InputDelivery::Release => {
                         held.release();
@@ -1149,7 +1176,7 @@ fn serve_input(screen: Arc<Screen>) {
                 }
             }
         }
-        let _ = on_active_desktop(|| held.release());
+        let _ = with_input_desktop(|_| held.release());
     }
 }
 
@@ -1162,52 +1189,100 @@ fn record_input_problem(source: &str, last: &mut Option<String>, problem: Option
     }
 }
 
-fn on_active_desktop<T>(apply: impl FnOnce() -> T) -> Result<T> {
-    unsafe {
-        let current = GetThreadDesktop(GetCurrentThreadId());
-        if current.is_null() {
-            return Err(io::Error::last_os_error()).context("get the input thread desktop");
+fn validate_console_input(
+    frame: Option<&Frame>,
+    display: Geometry,
+    desktop: &[u16],
+) -> std::result::Result<(), InputResult> {
+    let Some(frame) = frame.filter(|frame| frame.captured.elapsed() < Duration::from_secs(1)) else {
+        return Err(InputResult::CaptureUnavailable);
+    };
+    if frame.geometry != display || frame.console_desktop.as_deref() != Some(desktop) {
+        return Err(InputResult::DisplayChanged);
+    }
+    Ok(())
+}
+
+fn with_input_desktop<T>(apply: impl FnOnce(&InputDesktop) -> T) -> Result<T> {
+    let desktop = InputDesktop::open()?;
+    let _attachment = desktop.attach()?;
+    ensure!(desktop.is_active(), "Windows switched desktops before input arrived");
+    Ok(apply(&desktop))
+}
+
+pub(crate) struct InputDesktop {
+    handle: HDESK,
+    session: u32,
+    pub(crate) name: Arc<[u16]>,
+}
+
+impl InputDesktop {
+    pub(crate) fn open() -> Result<Self> {
+        // The console helper runs in the active physical Windows session on WinSta0.
+        let mut session = u32::MAX;
+        if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } == 0 {
+            return Err(io::Error::last_os_error()).context("get the console helper session");
         }
-        // SendInput checks the rights on the desktop the input thread is attached to.
-        let input = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_JOURNALPLAYBACK);
-        if input.is_null() {
+        let handle = unsafe {
+            OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_JOURNALPLAYBACK)
+        };
+        if handle.is_null() {
             return Err(io::Error::last_os_error()).context("open the active Windows desktop");
         }
-        let result = (|| {
-            ensure!(is_signed_in_desktop(input)?, "the signed-in Windows desktop is not active");
-            if SetThreadDesktop(input) == 0 {
-                return Err(io::Error::last_os_error()).context("attach to the active Windows desktop");
-            }
-            let result = apply();
-            SetThreadDesktop(current);
-            Ok(result)
-        })();
-        CloseDesktop(input);
-        result
-    }
-}
-
-fn signed_in_desktop_active() -> bool {
-    unsafe {
-        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
-        if desktop.is_null() {
-            return false;
+        let mut desktop = Self { handle, session, name: Arc::default() };
+        let mut name = [0u16; 256];
+        let mut needed = 0;
+        if unsafe { GetUserObjectInformationW(handle, UOI_NAME, name.as_mut_ptr().cast(),
+            size_of_val(&name) as u32, &mut needed) } == 0 {
+            return Err(io::Error::last_os_error()).context("read the active Windows desktop name");
         }
-        let active = is_signed_in_desktop(desktop).unwrap_or(false);
-        CloseDesktop(desktop);
-        active
+        let name = name.split(|&unit| unit == 0).next().unwrap_or_default();
+        ensure!(!name.is_empty(), "Windows returned an unnamed input desktop");
+        desktop.name = Arc::from(name);
+        Ok(desktop)
+    }
+
+    pub(crate) fn attach(&self) -> Result<DesktopAttachment<'_>> {
+        let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        if current.is_null() {
+            return Err(io::Error::last_os_error()).context("get the thread desktop");
+        }
+        if unsafe { SetThreadDesktop(self.handle) } == 0 {
+            return Err(io::Error::last_os_error()).context("attach to the active Windows desktop");
+        }
+        Ok(DesktopAttachment { current, _desktop: self })
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        let mut active = 0i32;
+        let mut needed = 0;
+        let read = unsafe {
+            GetUserObjectInformationW(self.handle, UOI_IO, (&mut active as *mut i32).cast(),
+                size_of::<i32>() as u32, &mut needed)
+        };
+        read != 0 && active != 0 && self.session == unsafe { WTSGetActiveConsoleSessionId() }
+    }
+
+    fn matches_frame(&self, frame: &Frame) -> bool {
+        frame.console_desktop.as_deref() == Some(self.name.as_ref())
     }
 }
 
-fn is_signed_in_desktop(desktop: HDESK) -> Result<bool> {
-    let mut name = [0u16; 256];
-    let mut needed = 0;
-    if unsafe { GetUserObjectInformationW(desktop, UOI_NAME, name.as_mut_ptr().cast(),
-        size_of_val(&name) as u32, &mut needed) } == 0 {
-        return Err(io::Error::last_os_error()).context("read the active Windows desktop name");
+impl Drop for InputDesktop {
+    fn drop(&mut self) {
+        unsafe { CloseDesktop(self.handle) };
     }
-    let name = name.split(|&unit| unit == 0).next().unwrap_or_default();
-    Ok(String::from_utf16_lossy(name).eq_ignore_ascii_case("Default"))
+}
+
+pub(crate) struct DesktopAttachment<'a> {
+    current: HDESK,
+    _desktop: &'a InputDesktop,
+}
+
+impl Drop for DesktopAttachment<'_> {
+    fn drop(&mut self) {
+        unsafe { SetThreadDesktop(self.current) };
+    }
 }
 
 pub(crate) fn receive_frames(
@@ -1306,6 +1381,7 @@ pub(crate) fn receive_frames(
                             damage: info.damage,
                             captured: Instant::now(),
                             cursor: info.cursor,
+                            console_desktop: None,
                             cursor_shape: info.cursor_shape.map(Arc::new),
                             activity: info.activity,
                             focused_window: info.focused_window,
