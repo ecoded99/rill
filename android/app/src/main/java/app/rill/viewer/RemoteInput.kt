@@ -18,7 +18,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-private const val DESKTOP_PAUSED = "Return to the signed-in Windows desktop on the PC to resume control."
+private const val DESKTOP_PAUSED = "Waiting for the active Windows desktop. Remote control will resume when it is ready."
 
 internal fun Offset.pointerPixel(picture: Picture): IntOffset {
     fun pixel(coordinate: Float, size: Int): Int {

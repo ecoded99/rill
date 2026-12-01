@@ -64,6 +64,15 @@
   IfSilent +2
   MessageBox MB_OK|MB_ICONEXCLAMATION "Windows could not start Rill's system services. Open Rill to share the signed-in desktop. $1"
   done_install:
+  ; Tauri's /R check also matches /RILLBACKGROUND. Leave the desktop app
+  ; closed after a successful service update so future updates can run idle.
+  IfSilent 0 done_background
+  ${GetOptions} $CMDLINE "/RILLBACKGROUND" $2
+  IfErrors done_background
+  StrCmp $0 "0" 0 +2
+  SetErrorLevel 0
+  Quit
+  done_background:
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

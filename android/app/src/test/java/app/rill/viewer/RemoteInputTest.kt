@@ -167,7 +167,7 @@ class RemoteInputTest {
         assertNull(input.beginGesture())
         assertNull(input.move(Offset(.5f, -.5f)))
         assertEquals(original, input.displayedPointer)
-        assertTrue(input.desktopMessage.orEmpty().contains("signed-in Windows desktop"))
+        assertTrue(input.desktopMessage.orEmpty().contains("Waiting for the active Windows desktop"))
         assertEquals(listOf("button", "move", "release"), fixture.packets.map { it.event })
         input.windowsDesktopReady(true)
         assertNull(input.desktopMessage)

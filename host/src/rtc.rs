@@ -731,6 +731,7 @@ fn zoom_motion_follows_the_visible_region() {
         damage: None,
         captured: started + Duration::from_millis(offset),
         cursor: None,
+        console_desktop: None,
         cursor_shape: None,
         activity: None,
         focused_window: None,
@@ -761,6 +762,7 @@ fn video_encoder_input_fits_both_rendered_axes_and_the_link_profile() {
         captured: Instant::now(),
         focused_window: None,
         cursor: None,
+        console_desktop: None,
         cursor_shape: None,
         activity: None,
     };
