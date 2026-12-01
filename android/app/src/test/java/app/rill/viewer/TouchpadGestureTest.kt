@@ -37,11 +37,14 @@ class TouchpadGestureTest {
         assertEquals(TouchpadAction.Click(0), sequence.frame(80, Finger(1, 3f, pressed = false)))
     }
 
-    @Test fun intentionalMoveIncludesSlopAndFinalPosition() {
+    @Test fun pointerMotionIgnoresSlopAndAFingerShiftOnRelease() {
         val sequence = Sequence()
         assertNull(sequence.frame(20, Finger(1, 8f)))
-        assertEquals(TouchpadAction.Move(Offset(12f, 0f)), sequence.frame(40, Finger(1, 12f)))
-        assertEquals(TouchpadAction.Move(Offset(9f, 0f)), sequence.frame(60, Finger(1, 21f, pressed = false)))
+        val first = sequence.frame(40, Finger(1, 12f)) as TouchpadAction.Move
+        assertEquals(2f, first.delta.x, .0001f)
+        assertEquals(0f, first.delta.y, .0001f)
+        assertEquals(TouchpadAction.Move(Offset(6f, 0f)), sequence.frame(50, Finger(1, 18f)))
+        assertNull(sequence.frame(60, Finger(1, 21f, 8f, pressed = false)))
     }
 
     @Test fun cancelledLongOrDisplacedLiftCannotClick() {

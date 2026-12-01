@@ -281,6 +281,7 @@ pub struct Screen {
     pub displays: watch::Receiver<Vec<Display>>,
     pub selected: Arc<AtomicU64>,
     pub viewers: Arc<AtomicUsize>,
+    pub(crate) input_paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     test_target: Option<Arc<AtomicBool>>,
 }
@@ -295,6 +296,9 @@ impl Screen {
         let (displays_tx, displays) = watch::channel(Vec::new());
         let selected = Arc::new(AtomicU64::new(AUTO_DISPLAY));
         let viewers = Arc::new(AtomicUsize::new(0));
+        let input_paused = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        let paused = input_paused.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let test_target = synthetic.then(|| Arc::new(AtomicBool::new(false)));
         let current = selected.clone();
@@ -312,6 +316,7 @@ impl Screen {
                         cancelled,
                         receivers,
                         current,
+                        paused,
                     );
                     return;
                 }
@@ -336,6 +341,7 @@ impl Screen {
             displays,
             selected,
             viewers,
+            input_paused,
             stop,
             test_target,
         }

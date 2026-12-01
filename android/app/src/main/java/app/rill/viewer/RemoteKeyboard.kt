@@ -2,12 +2,14 @@ package app.rill.viewer
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.view.inputmethod.EditorInfo
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.MaterialTheme
@@ -22,12 +24,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.PlatformTextInputInterceptor
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -35,6 +41,14 @@ import androidx.compose.ui.unit.dp
 
 private const val CHUNK_UNITS = 256
 private const val QUEUE_LIMIT = 256
+@OptIn(ExperimentalComposeUiApi::class)
+private val windowedKeyboard = PlatformTextInputInterceptor { request, next ->
+    next.startInputMethod { info ->
+        request.createInputConnection(info).also {
+            info.imeOptions = info.imeOptions or EditorInfo.IME_FLAG_NO_FULLSCREEN
+        }
+    }
+}
 
 internal class RemoteKeyQueue(
     private val sendText: (String) -> Int?,
@@ -199,7 +213,9 @@ internal fun RemoteNavigation(input: RemoteInput, modifier: Modifier) {
 }
 
 @Composable
-internal fun RemoteTextEntry(input: RemoteInput, draft: String, edit: (String) -> Unit, modifier: Modifier) {
+@OptIn(ExperimentalComposeUiApi::class)
+internal fun RemoteTextEntry(input: RemoteInput, draft: String, edit: (String) -> Unit, modifier: Modifier,
+                             close: (() -> Unit)?) {
     val focus = remember { FocusRequester() }
     val ime = LocalSoftwareKeyboardController.current
     val send = { if (input.sendDraft(draft)) edit("") }
@@ -212,17 +228,22 @@ internal fun RemoteTextEntry(input: RemoteInput, draft: String, edit: (String) -
     }
     Surface(modifier, color = MaterialTheme.colorScheme.surfaceContainer) {
         Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = draft,
-                onValueChange = edit,
-                modifier = Modifier.weight(1f)
-                    .focusRequester(focus)
-                    .onFocusChanged { input.editingText = it.isFocused },
-                label = { Text("Remote text", maxLines = 1) },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { send() }),
-            )
+            if (close != null) IconButton(onClick = close) {
+                Icon(painterResource(R.drawable.rill_keyboard), contentDescription = "Hide remote keyboard")
+            }
+            InterceptPlatformTextInput(windowedKeyboard) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = edit,
+                    modifier = Modifier.weight(1f)
+                        .focusRequester(focus)
+                        .onFocusChanged { input.editingText = it.isFocused },
+                    label = { Text("Remote text", maxLines = 1) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { send() }),
+                )
+            }
             TextButton(onClick = send, enabled = draft.isNotEmpty()) { Text("Send") }
             IconButton(
                 onClick = { input.navigationKey(8) },

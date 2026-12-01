@@ -43,16 +43,20 @@ internal class ViewerCamera(val window: IntSize, aspect: Float) {
             (projected.y * sampling).roundToInt().coerceAtLeast(1))
     }
 
-    fun followPointer(point: Offset, pointer: Offset, zoom: Float, fill: Boolean, inset: Float): Offset {
+    fun followPointer(point: Offset, previous: Offset, pointer: Offset, zoom: Float, fill: Boolean, inset: Float): Offset {
         val current = centerAt(point, zoom, fill)
-        fun follow(center: Float, cursor: Float, clip: Int, fitted: Int): Float {
+        fun follow(center: Float, before: Float, cursor: Float, clip: Int, fitted: Int): Float {
             val rendered = fitted * zoom
             val edge = if (rendered > clip) inset.coerceAtMost(clip / 4f) else 0f
             val reach = (clip / 2f - edge) / rendered
-            return center.coerceIn(cursor - reach, cursor + reach)
+            return when {
+                cursor > before -> center.coerceAtLeast(cursor - reach)
+                cursor < before -> center.coerceAtMost(cursor + reach)
+                else -> center
+            }
         }
-        return centerAt(Offset(follow(current.x, pointer.x, window.width, width),
-            follow(current.y, pointer.y, window.height, height)), zoom, fill)
+        return centerAt(Offset(follow(current.x, previous.x, pointer.x, window.width, width),
+            follow(current.y, previous.y, pointer.y, window.height, height)), zoom, fill)
     }
 
     fun transform(point: Offset, old: Float, next: Float, at: Offset, drag: Offset, fill: Boolean): Offset {

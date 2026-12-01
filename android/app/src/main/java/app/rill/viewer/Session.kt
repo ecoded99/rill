@@ -108,6 +108,7 @@ internal interface SessionListener {
     fun picture(picture: Picture)
     fun textResult(serial: Int, applied: Boolean)
     fun clickResult(serial: Int, applied: Boolean, reason: String?)
+    fun windowsDesktopReady(ready: Boolean)
     fun displays(catalog: DisplayCatalog?)
     fun patch(bitmap: Bitmap)
     fun detail(tile: DetailTile)
@@ -508,6 +509,7 @@ internal class Session(
                 listener.waiting(ConnectionWait.HostDisplay)
             }
             "displays" -> if (path == active) {
+                if (host.canControl) listener.windowsDesktopReady(data.optBoolean("desktop_ready", true))
                 displayCatalog = DisplayCatalog.parse(data)
                 listener.displays(displayCatalog)
             }
