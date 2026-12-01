@@ -138,6 +138,9 @@ class RemoteInputTest {
         input.click(0)
         input.clickResult(2, false, "input_unavailable")
         assertEquals("The Windows input service didn’t confirm the click.", input.clickMessage)
+        input.click(0)
+        input.clickResult(2, false, "pointer_position_changed")
+        assertEquals("Windows couldn’t move the pointer to the click target.", input.clickMessage)
         input.release()
     }
 
