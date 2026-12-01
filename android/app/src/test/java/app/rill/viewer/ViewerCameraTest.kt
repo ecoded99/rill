@@ -49,7 +49,7 @@ class ViewerCameraTest {
             for ((zoom, fill) in listOf(1f to false, camera.fillScale to true, 3f to false)) {
                 val point = Offset(.5f, .5f)
                 val moved = point + camera.sourceDelta(swipe, zoom)
-                val center = camera.followPointer(point, moved, zoom, fill, inset = 24f)
+                val center = camera.followPointer(point, point, moved, zoom, fill, inset = 24f)
                 assertEquals(point, center)
                 val rendered = camera.screenDelta(moved - center, zoom)
                 assertEquals(swipe.x, rendered.x, .0002f)
@@ -63,11 +63,11 @@ class ViewerCameraTest {
         val zoom = camera.fillScale
         val point = Offset(.5f, .5f)
         val nearEdge = Offset(.8f, .5f)
-        val followed = camera.followPointer(point, nearEdge, zoom, fill = true, inset = 24f)
+        val followed = camera.followPointer(point, point, nearEdge, zoom, fill = true, inset = 24f)
         assertTrue(followed.x > point.x)
         assertEquals(376f, camera.screenDelta(nearEdge - followed, zoom).x, .001f)
         val sourceEdge = Offset(1f, .5f)
-        val finalCenter = camera.followPointer(followed, sourceEdge, zoom, fill = true, inset = 24f)
+        val finalCenter = camera.followPointer(followed, nearEdge, sourceEdge, zoom, fill = true, inset = 24f)
         assertEquals(400f, camera.screenDelta(sourceEdge - finalCenter, zoom).x, .001f)
         assertEquals(1f, camera.viewport(finalCenter, zoom, fill = true).right, .0001f)
     }
@@ -77,8 +77,20 @@ class ViewerCameraTest {
         val zoom = 2f
         val panned = Offset(.5f, .25f)
         val pointer = Offset(.5f, 1f)
-        val center = camera.followPointer(panned, pointer, zoom, fill = false, inset = 24f)
+        val center = camera.followPointer(panned, Offset(.5f, .9f), pointer, zoom, fill = false, inset = 24f)
         assertTrue(center.y > panned.y)
         assertEquals(500f, camera.screenDelta(pointer - center, zoom).y, .001f)
+    }
+
+    @Test fun horizontalDragNearTheBottomEdgeDoesNotPanVertically() {
+        val camera = ViewerCamera(IntSize(800, 1000), 16f / 9f)
+        val zoom = 4f
+        val panned = Offset(.5f, .25f)
+        val start = Offset(.55f, .52f)
+        val end = Offset(.65f, start.y)
+        val center = camera.followPointer(panned, start, end, zoom, fill = false, inset = 24f)
+        assertTrue(center.x > panned.x)
+        assertEquals(panned.y, center.y, .0001f)
+        assertEquals(camera.screenOrigin(panned, zoom, false).y, camera.screenOrigin(center, zoom, false).y, .0001f)
     }
 }

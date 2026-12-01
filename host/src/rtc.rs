@@ -1140,13 +1140,15 @@ async fn run_peer(
                 {
                     let displays = rill.screen.displays.borrow();
                     let selected = rill.screen.selection(&displays);
-                    if announced_displays.as_ref().is_none_or(|(old_displays, old_selected)| {
-                        *old_displays != *displays || *old_selected != selected
+                    let desktop_ready = !rill.screen.input_paused.load(Ordering::Relaxed);
+                    if announced_displays.as_ref().is_none_or(|(old_displays, old_selected, old_ready)| {
+                        *old_displays != *displays || *old_selected != selected || *old_ready != desktop_ready
                     }) && send(&channels.control, json!({
                         "type":"displays", "displays":*displays, "selected":selected,
                         "can_select": device.role == Role::Control,
+                        "desktop_ready": desktop_ready,
                     })) {
-                        announced_displays = Some((displays.clone(), selected));
+                        announced_displays = Some((displays.clone(), selected, desktop_ready));
                     }
                 }
                 let buffered = channels.pixels.buffered_amount() as usize;

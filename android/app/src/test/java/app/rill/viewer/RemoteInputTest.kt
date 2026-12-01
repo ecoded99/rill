@@ -135,6 +135,48 @@ class RemoteInputTest {
         assertEquals(Offset(.2f, .4f), input.displayedPointer)
     }
 
+    @Test fun slowClickReceiptDoesNotMakeThePointerJumpBack() = runBlocking {
+        val fixture = Fixture(this, frame = Picture("video", 1, 640, 360, .2f, .6f,
+            clickReceipt = true, nativeCursor = true))
+        val input = fixture.input
+        val gesture = checkNotNull(input.beginGesture())
+        val target = input.move(Offset(0f, -.35f))
+        input.finishGesture(gesture, completed = true)
+        val tap = checkNotNull(input.beginGesture())
+        input.click(0)
+        input.finishGesture(tap, completed = true)
+        delay(800)
+        assertEquals(target, input.displayedPointer)
+        input.clickResult(2, true)
+        fixture.picture = fixture.picture.copy(pointerY = target!!.y)
+        input.hostPointerChanged()
+        assertNull(input.pointer)
+        assertEquals(target, input.displayedPointer)
+    }
+
+    @Test fun blockedDesktopStopsLocalPredictionAndRequiresANewGestureAfterUnlock() = runBlocking {
+        val original = Offset(.3f, .6f)
+        val fixture = Fixture(this, frame = Picture("video", 1, 640, 360, original.x, original.y,
+            clickReceipt = true, nativeCursor = true))
+        val input = fixture.input
+        val gesture = checkNotNull(input.beginGesture())
+        assertTrue(input.startDrag(gesture))
+        input.move(Offset(.25f, -.25f))
+        input.windowsDesktopReady(false)
+        assertFalse(input.dragging)
+        assertNull(input.beginGesture())
+        assertNull(input.move(Offset(.5f, -.5f)))
+        assertEquals(original, input.displayedPointer)
+        assertTrue(input.desktopMessage.orEmpty().contains("signed-in Windows desktop"))
+        assertEquals(listOf("button", "move", "release"), fixture.packets.map { it.event })
+        input.windowsDesktopReady(true)
+        assertNull(input.desktopMessage)
+        assertFalse(input.acceptsGesture(gesture))
+        val resumed = checkNotNull(input.beginGesture())
+        assertTrue(input.acceptsGesture(resumed))
+        input.finishGesture(resumed, completed = true)
+    }
+
     @Test fun remoteEnterWaitsForTheTextDraftReceipt() = runBlocking {
         val fixture = Fixture(this, frame = Picture("video", 1, 640, 360, textInput = true))
         fixture.input.changeKeyboard(true)
@@ -291,13 +333,13 @@ class RemoteInputTest {
         val zoom = 2f
         val start = Offset(.5f, .5f)
         val pointer = checkNotNull(input.move(camera.sourceDelta(Offset(480f, 0f), zoom)))
-        val center = camera.followPointer(start, pointer, zoom, fill = false, inset = 24f)
+        val center = camera.followPointer(start, start, pointer, zoom, fill = false, inset = 24f)
         assertTrue(center.x > start.x)
         assertEquals(.8, fixture.packets.single().fields.getDouble("x"), .0001)
         assertEquals(.5, fixture.packets.single().fields.getDouble("y"), .0001)
         assertEquals(376f, camera.screenDelta(pointer - center, zoom).x, .0001f)
         val next = checkNotNull(input.move(camera.sourceDelta(Offset(64f, 0f), zoom)))
-        val followed = camera.followPointer(center, next, zoom, fill = false, inset = 24f)
+        val followed = camera.followPointer(center, pointer, next, zoom, fill = false, inset = 24f)
         input.finishGesture(epoch, completed = true)
         assertEquals(.84, fixture.packets.last().fields.getDouble("x"), .0001)
         assertEquals(376f, camera.screenDelta(next - followed, zoom).x, .0001f)

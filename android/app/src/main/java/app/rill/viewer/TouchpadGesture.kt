@@ -65,13 +65,12 @@ internal class TouchpadGesture(
             mode = Mode.Move
             val startDrag = !dragging && heldMillis >= holdMillis
             dragging = dragging || startDrag
-            // The movement used to recognize a drag can include the finger shifting as it presses.
-            val delta = if (dragging) displacement * ((distance - slop) / distance) else displacement
-            return TouchpadAction.Move(delta, startDrag)
+            // The initial movement can include the finger shifting as it presses.
+            return TouchpadAction.Move(displacement * ((distance - slop) / distance), startDrag)
         }
         val delta = change.position - change.previousPosition
-        // A drag ends at the last pressed sample. Lifting the finger can shift its reported center.
-        return if (mode == Mode.Move && (change.pressed || !dragging) && delta != Offset.Zero) {
+        // Lifting the finger can shift its reported center.
+        return if (mode == Mode.Move && change.pressed && delta != Offset.Zero) {
             TouchpadAction.Move(delta)
         } else null
     }

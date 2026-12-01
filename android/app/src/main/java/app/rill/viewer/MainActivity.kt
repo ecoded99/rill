@@ -47,6 +47,7 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.layout
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -232,6 +233,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         requestStats(false)
         if (remoteInput.touchpad) remoteInput.changeTouchpad(false) else remoteInput.release()
         remoteInput.resetPointer()
+        remoteInput.windowsDesktopReady(true)
         remoteInput.changeKeyboard(false)
         session?.close()
         session = null
@@ -272,6 +274,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
     override fun route(route: Route?) {
         remoteInput.release()
         remoteInput.resetPointer()
+        remoteInput.windowsDesktopReady(true)
         path = route
         lastFrame = 0
         displayReady = false
@@ -283,6 +286,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
     override fun textResult(serial: Int, applied: Boolean) = remoteInput.keyboard.textResult(serial, applied)
     override fun clickResult(serial: Int, applied: Boolean, reason: String?) =
         remoteInput.clickResult(serial, applied, reason)
+    override fun windowsDesktopReady(ready: Boolean) = remoteInput.windowsDesktopReady(ready)
     override fun picture(picture: Picture) {
         val previous = this.picture
         val inputChanged = previous != null &&
@@ -421,14 +425,30 @@ private fun Viewer(model: ViewerModel) {
     val picture = model.picture
     val display = picture?.display
     var cameraDisplay by rememberSaveable { mutableStateOf(display) }
-    BoxWithConstraints(Modifier.fillMaxSize().imePadding().clipToBounds().background(Color(0xff272b2d))
+    val ime = WindowInsets.ime
+    val keyboardInsets = if (Build.VERSION.SDK_INT >= 30) {
+        val window = (context as ComponentActivity).window
+        Modifier.layout { measurable, bounds ->
+            val imeHeight = ime.getBottom(this)
+            // Some Android windows already shrink their content when the keyboard opens.
+            val visibleHeight = if (imeHeight == 0) bounds.maxHeight else {
+                val windowHeight = window.windowManager.currentWindowMetrics.bounds.height()
+                minOf(bounds.maxHeight, (windowHeight - imeHeight).coerceAtLeast(0))
+            }
+            val viewer = measurable.measure(bounds.copy(minHeight = visibleHeight, maxHeight = visibleHeight))
+            layout(bounds.maxWidth, bounds.maxHeight) { viewer.placeRelative(0, 0) }
+        }.consumeWindowInsets(ime)
+    } else Modifier.imePadding()
+    val topBar = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    BoxWithConstraints(Modifier.fillMaxSize().then(keyboardInsets).clipToBounds().background(Color(0xff272b2d))
         .semantics { testTagsAsResourceId = true },
         contentAlignment = Alignment.Center) {
         val aspect = picture?.let { it.sourceWidth.coerceAtLeast(1).toFloat() / it.sourceHeight.coerceAtLeast(1) } ?: (16f / 9)
         val density = LocalDensity.current
-        val topBar = constraints.maxWidth > constraints.maxHeight
         val cutout = WindowInsets.displayCutout.asPaddingValues()
-        val dockHeight = if (!toolsOpen && !input.keyboardOpen) 0.dp else with(density) { maxOf(48.dp, 28.sp.toDp() + 12.dp) } +
+        val compactKeyboard = input.keyboardOpen && maxHeight < 220.dp
+        val showDock = (toolsOpen || input.keyboardOpen) && !compactKeyboard
+        val dockHeight = if (!showDock) 0.dp else with(density) { maxOf(48.dp, 28.sp.toDp() + 12.dp) } +
             (if (topBar) cutout.calculateTopPadding() else cutout.calculateBottomPadding())
         val navigationHeight = if (input.keyboardOpen && maxHeight >= 280.dp) 44.dp else 0.dp
         val textHeight = if (input.keyboardOpen) {
@@ -456,8 +476,9 @@ private fun Viewer(model: ViewerModel) {
         }
         val inset = with(density) { 24.dp.toPx() }
         val movePointer = rememberUpdatedState<(Offset) -> Unit> { delta ->
+            val previous = input.displayedPointer ?: Offset(.5f, .5f)
             input.move(camera.sourceDelta(delta, zoom))?.let { pointer ->
-                center = camera.followPointer(center, pointer, zoom, fillMode, inset)
+                center = camera.followPointer(center, previous, pointer, zoom, fillMode, inset)
             }
         }
         val pinch = rememberUpdatedState<(TouchpadAction.Zoom) -> Unit> { action ->
@@ -573,7 +594,7 @@ private fun Viewer(model: ViewerModel) {
                     detectViewerTransform(::transform) { model.focus(viewport.value, settled = true) }
                 })
             PanIndicators(viewport, Modifier.matchParentSize())
-            (model.connectionFeedback.message ?: input.clickMessage)?.let { message ->
+            (input.desktopMessage ?: model.connectionFeedback.message ?: input.clickMessage)?.let { message ->
                 Surface(
                     modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(12.dp),
                     color = Color(0xff202527), contentColor = Color.White, shape = RoundedCornerShape(12.dp),
@@ -586,7 +607,8 @@ private fun Viewer(model: ViewerModel) {
         if (input.keyboardOpen && model.host?.canControl == true) {
             Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(textHeight)) {
                 if (navigationHeight > 0.dp) RemoteNavigation(input, Modifier.fillMaxWidth().height(navigationHeight))
-                RemoteTextEntry(input, draft, { draft = it }, Modifier.fillMaxWidth().weight(1f))
+                RemoteTextEntry(input, draft, { draft = it }, Modifier.fillMaxWidth().weight(1f),
+                    close = if (compactKeyboard) ::closeKeyboard else null)
             }
         }
         RemoteTextRecovery(input.keyboard,
@@ -595,7 +617,7 @@ private fun Viewer(model: ViewerModel) {
             .padding(top = if (topBar) controlsHeight else 0.dp)
             .safeDrawingPadding().padding(8.dp)
             .heightIn(max = ((maxHeight - controlsHeight) * .72f).coerceAtLeast(0.dp)))
-        if (toolsOpen || input.keyboardOpen) ViewerControls(model, topBar, { toolsOpen = false; closeKeyboard() },
+        if (showDock) ViewerControls(model, topBar, { toolsOpen = false; closeKeyboard() },
             Modifier.align(if (topBar) Alignment.TopCenter else Alignment.BottomCenter)
                 .padding(bottom = if (topBar) 0.dp else textHeight).fillMaxWidth().height(dockHeight),
             zoom, fillMode, camera.canEnlarge(zoom),

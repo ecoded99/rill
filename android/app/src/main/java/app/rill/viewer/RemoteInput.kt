@@ -18,6 +18,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+private const val DESKTOP_PAUSED = "Return to the signed-in Windows desktop on the PC to resume control."
+
 internal fun Offset.pointerPixel(picture: Picture): IntOffset {
     fun pixel(coordinate: Float, size: Int): Int {
         val extent = size.coerceAtLeast(1)
@@ -50,6 +52,8 @@ internal class RemoteInput(
     private var nextMove = 0L
     private var moveDirty = false
     private var pendingMove: Job? = null
+    private var desktopReady by mutableStateOf(true)
+    val desktopMessage get() = if (desktopReady) null else DESKTOP_PAUSED
     private var windowActive = false
     private var activityFocused = false
     private var popupFocused = false
@@ -133,7 +137,16 @@ internal class RemoteInput(
         }
     }
 
-    private fun canSend() = windowActive && (activityFocused || popupFocused) && ready()
+    fun windowsDesktopReady(ready: Boolean) {
+        if (desktopReady == ready) return
+        desktopReady = ready
+        if (!ready) {
+            release()
+            resetPointer()
+        }
+    }
+
+    private fun canSend() = desktopReady && windowActive && (activityFocused || popupFocused) && ready()
 
     private fun canTrackGesture() = touchpad && activityFocused && canSend()
 
@@ -191,7 +204,7 @@ internal class RemoteInput(
     }
 
     private fun settlePointer() {
-        if (gestureInProgress) return
+        if (gestureInProgress || dragging || pendingClick != null) return
         pointerSettle?.cancel()
         if (pointer == null || hostAtPointer()) {
             resetPointer()
@@ -252,7 +265,7 @@ internal class RemoteInput(
             return
         }
         if (!canSend()) {
-            reportClickFailure("Wait for a live picture before clicking.")
+            reportClickFailure(desktopMessage ?: "Wait for a live picture before clicking.")
             return
         }
         val where = buttonTarget()
@@ -263,15 +276,15 @@ internal class RemoteInput(
         discardMove()
         gestureMoved = false
         pointer = where
-        settlePointer()
         if (picture()?.clickReceipt == true) {
+            pointerSettle?.cancel()
+            pointerSettle = null
             clickNotice?.cancel()
             clickMessage = null
             pendingClick = sendClick(coordinates(where).put("button", button))
             if (pendingClick == null) reportClickFailure("Couldn’t send the click to Windows.")
             else clickNotice = scope.launch {
                 delay(4_000)
-                pendingClick = null
                 reportClickFailure("Windows didn’t confirm the click.")
             }
             return
@@ -281,18 +294,20 @@ internal class RemoteInput(
             release()
             reportClickFailure("Couldn’t send the click to Windows.")
         }
+        settlePointer()
     }
 
     fun clickResult(serial: Int, applied: Boolean, reason: String? = null) {
         if (pendingClick != serial) return
         pendingClick = null
         clickNotice?.cancel()
-        if (!applied) reportClickFailure(when (reason) {
+        if (applied) settlePointer()
+        else reportClickFailure(when (reason) {
             "display_changed" -> "The shared display changed. Tap again when the picture updates."
             "capture_unavailable" -> "Rill is waiting for a fresh Windows image. Tap again when the picture updates."
             "outside_display" -> "The pointer is outside the shared display."
             "pointer_position_changed" -> "Windows couldn’t move the pointer to the click target."
-            "desktop_unavailable" -> "Rill couldn’t reach the active Windows desktop."
+            "desktop_unavailable" -> DESKTOP_PAUSED
             "input_unavailable" -> "The Windows input service didn’t confirm the click."
             "windows_rejected" -> "Windows rejected the mouse input."
             else -> "Windows couldn’t apply the click."
@@ -301,6 +316,7 @@ internal class RemoteInput(
 
     private fun reportClickFailure(message: String) {
         pendingClick = null
+        settlePointer()
         clickNotice?.cancel()
         clickMessage = message
         clickNotice = scope.launch { delay(3_000); clickMessage = null }
@@ -355,11 +371,11 @@ internal class RemoteInput(
     }
 
     fun release() {
-        releaseControls()
-        keyboard.release()
         pendingClick = null
         clickNotice?.cancel()
         clickMessage = null
+        releaseControls()
+        keyboard.release()
     }
 
     fun resetPointer() {

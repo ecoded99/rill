@@ -77,7 +77,7 @@ use windows_sys::Win32::{
         RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
         StationsAndDesktops::{
             CloseDesktop, DESKTOP_JOURNALPLAYBACK, DESKTOP_READOBJECTS, DESKTOP_WRITEOBJECTS,
-            GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
+            GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop,
             UOI_NAME,
         },
         Threading::{
@@ -846,10 +846,12 @@ mod tests {
             assert!(Instant::now() < deadline, "synthetic catalog did not initialize");
             thread::sleep(Duration::from_millis(10));
         }
+        screen.input_paused.store(true, Ordering::Relaxed);
         let (reply, frame) = display_reply(&screen, false, None);
         assert!(!reply.displays.is_empty());
         assert!(reply.requested.is_some());
         assert!(reply.image.is_none() && frame.is_none());
+        assert!(reply.input_paused);
         assert_eq!(screen.viewers.load(Ordering::Relaxed), 0);
     }
 
@@ -968,6 +970,8 @@ struct DisplayReply {
     image: Option<ImageInfo>,
     #[serde(default)]
     requested: Option<u64>,
+    #[serde(default)]
+    input_paused: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1027,6 +1031,7 @@ pub fn run_console_helper() -> Result<()> {
 
 fn serve_frames(pipe: &mut File, screen: &Screen) -> Result<()> {
     let mut incoming = None;
+    let mut desktop_checked = None;
     loop {
         let next: CaptureRequest = read_message(pipe)?;
         if incoming != Some(next.display) {
@@ -1036,6 +1041,12 @@ fn serve_frames(pipe: &mut File, screen: &Screen) -> Result<()> {
         screen
             .viewers
             .store(usize::from(next.on), Ordering::Relaxed);
+        if !next.on {
+            desktop_checked = None;
+        } else if desktop_checked.is_none_or(|checked: Instant| checked.elapsed() >= Duration::from_millis(250)) {
+            screen.input_paused.store(!signed_in_desktop_active(), Ordering::Relaxed);
+            desktop_checked = Some(Instant::now());
+        }
         let (reply, payload) = display_reply(screen, next.on, next.known_image);
         write_message(pipe, &reply)?;
         if let Some(frame) = payload {
@@ -1060,6 +1071,7 @@ fn display_reply(
     let metadata = DisplayReply {
         displays: screen.displays.borrow().clone(),
         requested: Some(screen.selected.load(Ordering::Acquire)),
+        input_paused: screen.input_paused.load(Ordering::Relaxed),
         image: frame.as_ref().map(|frame| ImageInfo {
             reused,
             damage: frame.damage.clone(),
@@ -1085,6 +1097,7 @@ fn serve_input(screen: Arc<Screen>) {
             }
         };
         let mut held = HeldInput::default();
+        let mut release_pending = false;
         while let Ok(message) = read_message::<InputDelivery>(&mut pipe) {
             let confirmed = matches!(&message, InputDelivery::Text { .. } | InputDelivery::Click { .. });
             let current = || screen.current().filter(|frame| frame.captured.elapsed() < Duration::from_secs(1));
@@ -1093,30 +1106,32 @@ fn serve_input(screen: Arc<Screen>) {
                 Some(_) => Err(InputResult::DisplayChanged),
                 None => Err(InputResult::CaptureUnavailable),
             };
-            let result = on_active_desktop(|| match message {
-                InputDelivery::Release => {
+            let result = on_active_desktop(|| {
+                if std::mem::take(&mut release_pending) {
                     held.release();
-                    InputResult::Applied
                 }
-                InputDelivery::Apply { event, display } => {
-                    if validate(display).is_ok() {
-                        held.apply(event, display, false);
+                match message {
+                    InputDelivery::Release => {
+                        held.release();
+                        InputResult::Applied
                     }
-                    InputResult::Applied
-                }
-                InputDelivery::Text { text, display } => {
-                    match validate(display) {
+                    InputDelivery::Apply { event, display } => {
+                        if validate(display).is_ok() {
+                            held.apply(event, display, false);
+                        }
+                        InputResult::Applied
+                    }
+                    InputDelivery::Text { text, display } => match validate(display) {
                         Ok(()) => held.apply_text(text, display, false).try_recv().unwrap_or(InputResult::InputUnavailable),
                         Err(failure) => failure,
-                    }
-                }
-                InputDelivery::Click { x, y, button, display } => {
-                    match validate(display) {
+                    },
+                    InputDelivery::Click { x, y, button, display } => match validate(display) {
                         Ok(()) => held.apply_click(x, y, button, display, false).try_recv().unwrap_or(InputResult::InputUnavailable),
                         Err(failure) => failure,
-                    }
+                    },
                 }
             });
+            release_pending = result.is_err();
             if confirmed {
                 let receipt = match result {
                     Ok(result) => {
@@ -1159,15 +1174,7 @@ fn on_active_desktop<T>(apply: impl FnOnce() -> T) -> Result<T> {
             return Err(io::Error::last_os_error()).context("open the active Windows desktop");
         }
         let result = (|| {
-            let mut name = [0u16; 256];
-            let mut needed = 0;
-            if GetUserObjectInformationW(input, UOI_NAME, name.as_mut_ptr().cast(),
-                size_of_val(&name) as u32, &mut needed) == 0 {
-                return Err(io::Error::last_os_error()).context("read the active Windows desktop name");
-            }
-            let name = name.split(|&unit| unit == 0).next().unwrap_or_default();
-            ensure!(String::from_utf16_lossy(name).eq_ignore_ascii_case("Default"),
-                "the signed-in Windows desktop is not active");
+            ensure!(is_signed_in_desktop(input)?, "the signed-in Windows desktop is not active");
             if SetThreadDesktop(input) == 0 {
                 return Err(io::Error::last_os_error()).context("attach to the active Windows desktop");
             }
@@ -1180,12 +1187,36 @@ fn on_active_desktop<T>(apply: impl FnOnce() -> T) -> Result<T> {
     }
 }
 
+fn signed_in_desktop_active() -> bool {
+    unsafe {
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desktop.is_null() {
+            return false;
+        }
+        let active = is_signed_in_desktop(desktop).unwrap_or(false);
+        CloseDesktop(desktop);
+        active
+    }
+}
+
+fn is_signed_in_desktop(desktop: HDESK) -> Result<bool> {
+    let mut name = [0u16; 256];
+    let mut needed = 0;
+    if unsafe { GetUserObjectInformationW(desktop, UOI_NAME, name.as_mut_ptr().cast(),
+        size_of_val(&name) as u32, &mut needed) } == 0 {
+        return Err(io::Error::last_os_error()).context("read the active Windows desktop name");
+    }
+    let name = name.split(|&unit| unit == 0).next().unwrap_or_default();
+    Ok(String::from_utf16_lossy(name).eq_ignore_ascii_case("Default"))
+}
+
 pub(crate) fn receive_frames(
     frames: watch::Sender<Option<Arc<Frame>>>,
     displays: watch::Sender<Vec<Display>>,
     stop: Arc<AtomicBool>,
     viewers: Arc<AtomicUsize>,
     selected: Arc<AtomicU64>,
+    input_paused: Arc<AtomicBool>,
 ) {
     let mut state = None;
     while !stop.load(Ordering::Acquire) {
@@ -1212,6 +1243,9 @@ pub(crate) fn receive_frames(
                     .context("send capture request")?;
                     let data: DisplayReply =
                         read_message(&mut pipe).context("read display catalog reply")?;
+                    if active {
+                        input_paused.store(data.input_paused, Ordering::Relaxed);
+                    }
                     if !active {
                         let monitor_count =
                             data.displays.iter().filter(|display| display.id != "all").count();
