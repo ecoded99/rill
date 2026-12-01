@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.positionChanged
@@ -182,7 +183,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
         ready = { host?.canControl == true && path != null && displayReady && hasPicture && (picture?.inputRevision ?: 0) != 0 },
         picture = { picture },
         send = { event, fields -> session?.input(event, fields) == true },
-        sendMove = { fields, dragging -> session?.input("move", fields, orderedMove = dragging) == true },
+        sendMove = { fields, ordered -> session?.input("move", fields, orderedMove = ordered) == true },
         sendText = { session?.sendText(it) },
         sendClick = { session?.sendClick(it) },
     )
@@ -270,6 +271,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
 
     override fun route(route: Route?) {
         remoteInput.release()
+        remoteInput.resetPointer()
         path = route
         lastFrame = 0
         displayReady = false
@@ -306,6 +308,7 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
             connectionFeedback.waiting(ConnectionWait.Image, hasPicture)
         }
         this.picture = picture
+        remoteInput.hostPointerChanged()
         displayReady = true
     }
     override fun patch(bitmap: Bitmap) {
@@ -555,7 +558,7 @@ private fun Viewer(model: ViewerModel) {
                         } finally { android.os.Trace.endSection() }
                     }
                 }
-                WindowsPointer(picture, camera, center, zoom, fillMode, Modifier.matchParentSize())
+                WindowsPointer(input, picture, camera, center, zoom, fillMode, Modifier.matchParentSize())
             }
             if (model.host?.canControl == true && input.touchpad) {
                 Box(Modifier.matchParentSize().remoteTouchpad(input, camera, movePointer, pinch, settlePinch))
@@ -607,37 +610,38 @@ private fun Viewer(model: ViewerModel) {
 }
 
 @Composable
-private fun WindowsPointer(picture: Picture, camera: ViewerCamera, center: Offset, zoom: Float,
+private fun WindowsPointer(input: RemoteInput, picture: Picture, camera: ViewerCamera, center: Offset, zoom: Float,
                            fillMode: Boolean, modifier: Modifier) {
-    val x = picture.pointerX ?: return
-    val y = picture.pointerY ?: return
-    if (x !in 0f..1f || y !in 0f..1f) return
     val shape = picture.cursorShape
     val image = remember(shape) { shape?.bitmap?.asImageBitmap() }
+    val fallback = remember {
+        Path().apply {
+            moveTo(0f, 0f)
+            lineTo(0f, 18f)
+            lineTo(5f, 14f)
+            lineTo(8.5f, 21f)
+            lineTo(11f, 20f)
+            lineTo(8f, 13f)
+            lineTo(14f, 13f)
+            close()
+        }
+    }
     Canvas(modifier) {
-        val point = camera.screenOrigin(center, zoom, fillMode) + camera.screenDelta(Offset(x, y), zoom)
-        if (shape != null && image != null) {
-            val edge = maxOf(image.width, image.height)
-            val scale = (camera.screenDelta(Offset(1f, 0f), zoom).x / picture.sourceWidth.coerceAtLeast(1))
-                .coerceIn(16.dp.toPx() / edge, 48.dp.toPx() / edge)
-            drawImage(image, dstOffset = IntOffset((point.x - shape.hotspotX * scale).roundToInt(),
-                (point.y - shape.hotspotY * scale).roundToInt()),
-                dstSize = IntSize((image.width * scale).roundToInt().coerceAtLeast(1),
-                    (image.height * scale).roundToInt().coerceAtLeast(1)))
-        } else {
-            val unit = 1.dp.toPx()
-            val arrow = Path().apply {
-                moveTo(point.x, point.y)
-                lineTo(point.x, point.y + 13 * unit)
-                lineTo(point.x + 3.5f * unit, point.y + 10 * unit)
-                lineTo(point.x + 6 * unit, point.y + 15 * unit)
-                lineTo(point.x + 8 * unit, point.y + 14 * unit)
-                lineTo(point.x + 5.5f * unit, point.y + 9 * unit)
-                lineTo(point.x + 10 * unit, point.y + 9 * unit)
-                close()
+        val cursor = input.displayedPointer ?: return@Canvas
+        val point = camera.screenOrigin(center, zoom, fillMode) + camera.screenDelta(cursor, zoom)
+        val projected = camera.screenDelta(Offset(1f, 1f), zoom)
+        val sx = projected.x / picture.sourceWidth.coerceAtLeast(1)
+        val sy = projected.y / picture.sourceHeight.coerceAtLeast(1)
+        withTransform({
+            translate(point.x - (shape?.hotspotX ?: 0) * sx, point.y - (shape?.hotspotY ?: 0) * sy)
+            scale(sx, sy, pivot = Offset.Zero)
+        }) {
+            if (image != null) {
+                drawImage(image)
+            } else {
+                drawPath(fallback, Color.Black, style = Stroke(2f))
+                drawPath(fallback, Color.White)
             }
-            drawPath(arrow, Color.Black, style = Stroke(2.dp.toPx()))
-            drawPath(arrow, Color.White)
         }
     }
 }

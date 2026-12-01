@@ -19,9 +19,10 @@ class RemoteInputTest {
     private class Fixture(scope: CoroutineScope, confirmedClicks: Boolean = false,
                           frame: Picture = Picture("video", 1, 640, 360, clickReceipt = confirmedClicks)) {
         var ready = true
+        var picture = frame
         val packets = mutableListOf<Packet>()
         val sentText = mutableListOf<String>()
-        val input = RemoteInput(scope, { ready }, { frame },
+        val input = RemoteInput(scope, { ready }, { picture },
             { event, fields -> packets.add(Packet(event, fields)) },
             { fields, ordered -> packets.add(Packet("move", fields, ordered)) },
             { sentText.add(it); 3 }, clock = { 0L },
@@ -34,17 +35,47 @@ class RemoteInputTest {
         }
     }
 
-    @Test fun tapUsesTheWindowsCursorDisplayedToTheViewer() = runBlocking {
+    @Test fun tapUsesThePredictedCursorDisplayedToTheViewer() = runBlocking {
         val fixture = Fixture(this, frame = Picture("video", 1, 640, 360, .2f, .4f,
             clickReceipt = true, nativeCursor = true))
         val input = fixture.input
         input.move(Offset(.3f, .1f))
+        assertEquals(Offset(.5f, .5f), input.displayedPointer)
         input.click(0)
         val click = fixture.packets.last()
         assertEquals("click", click.event)
-        assertEquals(.2, click.fields.getDouble("x"), .0001)
-        assertEquals(.4, click.fields.getDouble("y"), .0001)
+        assertEquals(.5, click.fields.getDouble("x"), .0001)
+        assertEquals(.5, click.fields.getDouble("y"), .0001)
         input.clickResult(2, true)
+        input.resetPointer()
+    }
+
+    @Test fun gestureLiftSendsTheFinalPositionReliablyAndWaitsForMatchingHostPosition() = runBlocking {
+        val fixture = Fixture(this, frame = Picture("video", 1, 640, 360, .2f, .4f))
+        val input = fixture.input
+        val epoch = checkNotNull(input.beginGesture())
+        input.move(Offset(.3f, .1f))
+        input.finishGesture(epoch, completed = true)
+        assertEquals(listOf(false, true), fixture.packets.map { it.orderedMove })
+        fixture.picture = fixture.picture.copy(pointerX = .3f, pointerY = .45f)
+        input.hostPointerChanged()
+        assertEquals(Offset(.5f, .5f), input.displayedPointer)
+        fixture.picture = fixture.picture.copy(pointerX = .5f, pointerY = .5f)
+        input.hostPointerChanged()
+        assertNull(input.pointer)
+        fixture.picture = fixture.picture.copy(pointerX = .75f)
+        input.hostPointerChanged()
+        assertEquals(Offset(.75f, .5f), input.displayedPointer)
+    }
+
+    @Test fun unconfirmedPositionReturnsToTheHostCursor() = runBlocking {
+        val fixture = Fixture(this, frame = Picture("video", 1, 640, 360, .2f, .4f))
+        val input = fixture.input
+        val epoch = checkNotNull(input.beginGesture())
+        input.move(Offset(.3f, .1f))
+        input.finishGesture(epoch, completed = true)
+        withTimeout(2_000) { while (input.pointer != null) delay(16) }
+        assertEquals(Offset(.2f, .4f), input.displayedPointer)
     }
 
     @Test fun remoteEnterWaitsForTheTextDraftReceipt() = runBlocking {
