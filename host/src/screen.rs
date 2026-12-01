@@ -111,9 +111,13 @@ impl Geometry {
         }
     }
     pub(crate) fn relative_position(self, x: i32, y: i32) -> Option<(f32, f32)> {
-        let x = (i64::from(x) - i64::from(self.left)) as f32 / self.width as f32;
-        let y = (i64::from(y) - i64::from(self.top)) as f32 / self.height as f32;
-        ((0.0..1.0).contains(&x) && (0.0..1.0).contains(&y)).then_some((x, y))
+        let x = i64::from(x) - i64::from(self.left);
+        let y = i64::from(y) - i64::from(self.top);
+        if !(0..i64::from(self.width)).contains(&x) || !(0..i64::from(self.height)).contains(&y) {
+            return None;
+        }
+        // Report a point inside the pixel so a viewer can send it back to `point`.
+        Some(((x as f32 + 0.5) / self.width as f32, (y as f32 + 0.5) / self.height as f32))
     }
 }
 
@@ -981,8 +985,12 @@ fn cursor_uses_shared_monitors_physical_bounds() {
         revision: 1,
         source: 0,
     };
-    assert_eq!(display.relative_position(-1080, 877), Some((0.25, 0.5)));
-    assert_eq!(display.relative_position(-1440, -403), Some((0.0, 0.0)));
+    for x in -1440..0 {
+        let desktop_y = -403 + (x + 1440) * 2559 / 1439;
+        let (normalized_x, normalized_y) = display.relative_position(x, desktop_y).unwrap();
+        assert_eq!(display.point(normalized_x, normalized_y), Some((x, desktop_y)));
+    }
+    assert_eq!(display.relative_position(-1441, 877), None);
     assert_eq!(display.relative_position(0, 877), None);
     // Controller packets use picture coordinates, including on monitors above or left of primary.
     assert_eq!(display.point(0.25, 0.5), Some((-1080, 877)));

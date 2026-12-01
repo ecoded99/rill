@@ -10,13 +10,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
-import kotlin.math.abs
+
+internal fun Offset.pointerPixel(picture: Picture): IntOffset {
+    fun pixel(coordinate: Float, size: Int): Int {
+        val extent = size.coerceAtLeast(1)
+        return (coordinate.toDouble() * extent).toInt().coerceIn(0, extent - 1)
+    }
+    return IntOffset(pixel(x, picture.sourceWidth), pixel(y, picture.sourceHeight))
+}
 
 internal class RemoteInput(
     private val scope: CoroutineScope,
@@ -36,6 +44,7 @@ internal class RemoteInput(
         private set
     val displayedPointer get() = pointer ?: hostPointer()
     private var pointerSettle: Job? = null
+    private var gestureInProgress = false
     private var gestureMoved = false
     private var nextMove = 0L
     private var moveDirty = false
@@ -103,7 +112,9 @@ internal class RemoteInput(
             if (activityFocused && !focused) {
                 if (dragEpoch != null) endDrag()
                 gestureEpoch++
+                gestureInProgress = false
                 discardMove()
+                if (!dragging) settlePointer()
             }
             activityFocused = focused
         }
@@ -122,24 +133,34 @@ internal class RemoteInput(
 
     private fun canSend() = windowActive && (activityFocused || popupFocused) && ready()
 
-    fun beginGesture() = gestureEpoch.takeIf { touchpad && activityFocused && canSend() }
+    private fun canTrackGesture() = touchpad && activityFocused && canSend()
 
-    fun acceptsGesture(epoch: Long) = epoch == beginGesture()
+    fun beginGesture(): Long? {
+        if (!canTrackGesture()) return null
+        gestureInProgress = true
+        // Keep the shown target steady while the finger is down, even if a
+        // delayed host position arrives or the previous move times out.
+        pointerSettle?.cancel()
+        pointerSettle = null
+        return gestureEpoch
+    }
+
+    fun acceptsGesture(epoch: Long) = gestureInProgress && epoch == gestureEpoch && canTrackGesture()
 
     fun finishGesture(epoch: Long, completed: Boolean) {
         if (epoch != gestureEpoch) return
         if (!completed) {
             discardMove()
             if (dragging) release()
-            else if (gestureMoved) settlePointer()
         } else if (dragEpoch == epoch) {
             endDrag()
         } else if (gestureMoved) {
             // A final reliable move keeps a dropped fast packet from leaving the
             // real cursor behind after the finger lifts.
             flushMove(ordered = true, force = !hostAtPointer())
-            if (!dragging) settlePointer()
         }
+        gestureInProgress = false
+        if (!dragging) settlePointer()
         gestureMoved = false
     }
 
@@ -156,8 +177,7 @@ internal class RemoteInput(
         val local = pointer ?: return true
         val actual = hostPointer() ?: return false
         val frame = picture() ?: return false
-        return abs(actual.x - local.x) * frame.sourceWidth <= 1f &&
-            abs(actual.y - local.y) * frame.sourceHeight <= 1f
+        return actual.pointerPixel(frame) == local.pointerPixel(frame)
     }
 
     fun hostPointerChanged() {
@@ -165,6 +185,7 @@ internal class RemoteInput(
     }
 
     private fun settlePointer() {
+        if (gestureInProgress) return
         pointerSettle?.cancel()
         if (pointer == null || hostAtPointer()) {
             resetPointer()
@@ -172,13 +193,6 @@ internal class RemoteInput(
         }
         pointerSettle = scope.launch {
             delay(650)
-            val start = pointer
-            if (start != null) repeat(5) { step ->
-                delay(16)
-                val actual = hostPointer() ?: return@repeat
-                val fraction = (step + 1) / 5f
-                pointer = start + (actual - start) * fraction
-            }
             pointer = null
             pointerSettle = null
         }
@@ -347,6 +361,7 @@ internal class RemoteInput(
 
     private fun releaseControls() {
         gestureEpoch++
+        gestureInProgress = false
         gestureMoved = false
         discardMove()
         send("release", JSONObject())

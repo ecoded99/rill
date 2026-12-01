@@ -41,7 +41,7 @@ export class RemoteSession {
   private inputSerial = 0;
   private lastPointerMove = -Infinity;
   private pointerMoveTimer: number | undefined;
-  private pendingPointerMove: { x: number; y: number } | undefined;
+  private pendingPointerMove: { point: { x: number; y: number }; ordered: boolean } | undefined;
   private revision = 0;
   private displayCatalog: DisplayCatalog | null = null;
   private sentVideoViewport: [number, number] | null = null;
@@ -75,9 +75,9 @@ export class RemoteSession {
     this.sendInput("control", event);
   }
 
-  movePointer(point: { x: number; y: number }): void {
+  movePointer(point: { x: number; y: number }, ordered: boolean): void {
     if (this.host.role !== "control" || !this.active?.viable || !this.revision) return;
-    this.pendingPointerMove = point;
+    this.pendingPointerMove = { point, ordered };
     if (this.pointerMoveTimer !== undefined) return;
     const delay = this.lastPointerMove + 40 - performance.now();
     if (delay <= 0) this.flushPointerMove();
@@ -85,11 +85,11 @@ export class RemoteSession {
   }
 
   private flushPointerMove(): void {
-    const point = this.pendingPointerMove;
+    const move = this.pendingPointerMove;
     this.clearPointerMove();
-    if (!point) return;
+    if (!move) return;
     this.lastPointerMove = performance.now();
-    this.sendInput("fast", { event: "move", ...point });
+    this.sendInput(move.ordered ? "control" : "fast", { event: "move", ...move.point });
   }
 
   private clearPointerMove(): void {

@@ -627,11 +627,11 @@ private fun WindowsPointer(input: RemoteInput, picture: Picture, camera: ViewerC
         }
     }
     Canvas(modifier) {
-        val cursor = input.displayedPointer ?: return@Canvas
-        val point = camera.screenOrigin(center, zoom, fillMode) + camera.screenDelta(cursor, zoom)
+        val cursor = input.displayedPointer?.pointerPixel(picture) ?: return@Canvas
         val projected = camera.screenDelta(Offset(1f, 1f), zoom)
         val sx = projected.x / picture.sourceWidth.coerceAtLeast(1)
         val sy = projected.y / picture.sourceHeight.coerceAtLeast(1)
+        val point = camera.screenOrigin(center, zoom, fillMode) + Offset(cursor.x * sx, cursor.y * sy)
         withTransform({
             translate(point.x - (shape?.hotspotX ?: 0) * sx, point.y - (shape?.hotspotY ?: 0) * sy)
             scale(sx, sy, pivot = Offset.Zero)
