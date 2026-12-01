@@ -297,7 +297,15 @@ impl AdaptiveProfile {
             bps
         };
         self.patch_bandwidth = (effective_bitrate * 7 / 10).clamp(8_000, 128_000);
-        (Profile::from_bitrate(effective_bitrate), constrained)
+        let target = Profile::from_bitrate(effective_bitrate);
+        // A steady high-quality stream should survive small variations in the
+        // bandwidth probe near the upgrade threshold.
+        let target = if self.current == Profile::Full && !constrained && effective_bitrate >= 1_750_000 {
+            Profile::Full
+        } else {
+            target
+        };
+        (target, constrained)
     }
 
     /// Apply fresh congestion feedback between the periodic upgrade samples.
@@ -357,6 +365,21 @@ mod tests {
             profile.update(1_000_000, 0.0, 20, 0);
         }
         assert_eq!(profile.current, Profile::Balanced);
+    }
+
+    #[test]
+    fn full_video_ignores_small_bandwidth_dips_and_still_backs_off() {
+        let mut profile = AdaptiveProfile::default();
+        profile.start(2_400_000, 0.0, 30);
+        for bitrate in [2_020_000, 2_120_000, 1_800_000, 2_200_000] {
+            profile.back_off(bitrate, 0.0, 30, 0);
+            profile.update(bitrate, 0.0, 30, 0);
+            assert_eq!(profile.current, Profile::Full);
+        }
+        profile.back_off(1_800_000, 10.0, 300, 0);
+        assert_eq!(profile.current, Profile::Balanced);
+        profile.back_off(128_000, 0.0, 300, 0);
+        assert_eq!(profile.current, Profile::Patches);
     }
 
     #[test]

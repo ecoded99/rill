@@ -2,9 +2,9 @@
 
 Rill shares a Windows desktop with paired Windows and Android devices. It uses WebRTC video on capable links and can stream independent WebP updates when the connection slows. Devices paired with a full-control invitation can move the pointer and type. Viewing grants allow pan and zoom. The host prioritizes the pointer, recent input, or a pinned area.
 
-Viewers that support independent updates also use WebP for small changes on fast links. Wide motion uses video. A large desktop viewer can request higher resolution and a higher encoder ceiling on a fast viewing link. On Android, **kbps in** measures received transport payload. [WebRTC statistics](https://www.w3.org/TR/webrtc-stats/)
+Rill keeps a high-quality video stream on fast links, including during motion and zoom. A large viewer can request higher resolution and a higher encoder ceiling when the link supports it. On Android, **kbps in** measures received transport payload. [WebRTC statistics](https://www.w3.org/TR/webrtc-stats/)
 
-The Android viewer starts with video when the link supports it and uses patches on constrained links. On a quiet fast link, the viewer keeps showing video until the sharper tiles are ready. When you zoom in, Rill sharpens the visible area starting near the center. Animation elsewhere on the desktop can continue while those pixels sharpen. The rate of refinement depends on available bandwidth.
+On constrained links, the Android viewer can use independent WebP updates. When you zoom in while using these updates, Rill sharpens the visible area starting near the center. Animation elsewhere on the desktop can continue while those pixels sharpen. The rate of refinement depends on available bandwidth.
 
 Panning or zooming reuses detail already on the phone. The host sends newly visible tiles, replacements for changed pixels, and finer samples where the new zoom needs them. The phone can also reuse offscreen tiles when you pan back. The cache has a 32 MiB pixel budget. A new capture generation or connection resets the delivery records. During an interruption the viewer can continue displaying the last sharp image.
 

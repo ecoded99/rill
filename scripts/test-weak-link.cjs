@@ -577,23 +577,25 @@ async function main() {
       }
       if (touchpad) {
         assert.equal(first.width, 1280, "touchpad video must use the requested render size");
-        await page.waitForFunction(() => window.rillLabStatus?.hold_video && window.rillLabStatus.compact_focus,
-          undefined, { timeout: 10_000 });
         const inverted = await page.evaluate(stripeFixture, { width: fixtureWidth, inverted: true });
         await page.evaluate(() => {
-          const { control, fast, pixels } = window.rillLabChannels;
-          window.rillLabZoomStatuses = [];
-          window.rillLabZoomBases = new Set();
+          const { control, pixels } = window.rillLabChannels;
+          window.rillLabFastStatuses = [window.rillLabStatus].filter(Boolean);
+          window.rillLabPatchGenerations = new Set();
           control.addEventListener("message", ({ data }) => {
             const packet = JSON.parse(data);
-            if (packet.type === "status") window.rillLabZoomStatuses.push(packet);
+            if (packet.type === "status") window.rillLabFastStatuses.push(packet);
           });
           pixels.addEventListener("message", ({ data }) => {
-            const packet = new DataView(data);
-            if ([0, 1, 3, 4, 6, 8].includes(packet.getUint32(24, true))) {
-              window.rillLabZoomBases.add(packet.getUint32(4, true));
-            }
+            if (data.byteLength >= 4) window.rillLabPatchGenerations.add(new DataView(data).getUint32(0, true));
           });
+        });
+        // Leave Fit idle past the previous video-to-patch handoff window.
+        await pause(2800);
+        const fit = await page.evaluate(() => window.rillLabReadPicture());
+        assert.equal(fit?.mode, "video", "a quiet fast link must stay in video");
+        assert.equal(fit?.width, 1280, "the quiet fit picture must retain its render size");
+        await page.evaluate(() => {
           const focus = new DataView(new ArrayBuffer(31));
           focus.setUint8(0, 82);
           focus.setUint8(1, 86);
@@ -602,26 +604,34 @@ async function main() {
           focus.setUint32(7, 1920, true);
           focus.setUint32(11, 1080, true);
           [.25, 0, .75, 1].forEach((value, index) => focus.setFloat32(15 + index * 4, value, true));
-          fast.send(focus.buffer);
+          window.rillLabChannels.fast.send(focus.buffer);
         });
-        await pause(750);
-        for (let frame = 0; frame < 10; frame++) {
+        await page.waitForFunction(() => {
+          const picture = window.rillLabReadPicture();
+          return picture?.mode === "video" && picture.width === 1920 && picture.contrast > 100;
+        }, undefined, { timeout: 7000 });
+        for (let frame = 0; frame < 4; frame++) {
           const source = frame % 2 === 0 ? inverted : fixture;
           const pending = local.fixturePath + ".next";
           writeFileSync(pending, Buffer.from(source.split(",")[1], "base64"));
           renameSync(pending, local.fixturePath);
-          await pause(400);
+          await page.waitForFunction(inverted => {
+            const picture = window.rillLabReadPicture();
+            return picture?.mode === "video" && picture.width === 1920 &&
+              (inverted ? -picture.contrast : picture.contrast) > 100;
+          }, frame % 2 === 0, { timeout: 4000 });
+          await pause(350);
         }
+        await pause(1400);
         const observed = await page.evaluate(() => ({
-          modes: window.rillLabZoomStatuses.map(({ mode }) => mode),
-          generations: [...new Set(window.rillLabZoomStatuses.map(({ generation }) => generation))],
-          updatedBases: window.rillLabZoomBases.size,
+          modes: window.rillLabFastStatuses.map(({ mode }) => mode),
+          generations: [...new Set(window.rillLabFastStatuses.map(({ generation }) => generation))],
+          settled: window.rillLabReadPicture(),
         }));
-        assert.ok(observed.modes.length >= 3 && observed.modes.every(mode => mode === "patches"), JSON.stringify(observed));
-        assert.equal(observed.generations.length, 1, "zoomed motion must preserve the patch generation");
-        assert.ok(observed.updatedBases >= 2, "zoomed motion must continue delivering changes");
-        console.log(JSON.stringify({ zoomedMotion: observed }));
-        return;
+        assert.ok(observed.modes.length >= 3 && observed.modes.every(mode => mode === "video"), JSON.stringify(observed));
+        assert.equal(observed.generations.length, 1, "motion and zoom must preserve the video generation");
+        assert.ok(observed.settled?.width === 1920 && observed.settled.contrast > 100, JSON.stringify(observed));
+        console.log(JSON.stringify({ steadyFastVideo: observed }));
       }
       if (wideDesktop) {
         await pause(2200);
@@ -631,7 +641,19 @@ async function main() {
       }
       const changedAt = performance.now();
       Object.assign(shape, { bps: 128_000, delay: 150, loss: 0.02 });
-      await patchMode(page, 12_000, 175);
+      if (touchpad) {
+        // This browser advertises Android's capabilities to exercise host policy. Check the
+        // wire fallback because the desktop canvas does not assemble Android detail packets.
+        await page.waitForFunction(() => {
+          const status = window.rillLabStatus;
+          return status?.mode === "patches" && status.bitrate <= 175_000 &&
+            window.rillLabPatchGenerations.has(status.generation);
+        }, undefined, { timeout: 15_000 }).catch(async error => {
+          console.error(await page.evaluate(() => window.rillLabFastStatuses.slice(-10)
+            .map(({ mode, generation, bitrate, rtt }) => ({ mode, generation, bitrate, rtt }))));
+          throw error;
+        });
+      } else await patchMode(page, 12_000, 175);
       console.log(JSON.stringify({ downshiftToPatchesMs: Math.round(performance.now() - changedAt) }));
       return;
     }
