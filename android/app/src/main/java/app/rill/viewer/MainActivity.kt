@@ -278,7 +278,8 @@ internal class ViewerModel(private val app: Application) : AndroidViewModel(app)
 
     override fun track(track: VideoTrack?) { this.track = track }
     override fun textResult(serial: Int, applied: Boolean) = remoteInput.keyboard.textResult(serial, applied)
-    override fun clickResult(serial: Int, applied: Boolean) = remoteInput.clickResult(serial, applied)
+    override fun clickResult(serial: Int, applied: Boolean, reason: String?) =
+        remoteInput.clickResult(serial, applied, reason)
     override fun picture(picture: Picture) {
         val previous = this.picture
         val inputChanged = previous != null &&

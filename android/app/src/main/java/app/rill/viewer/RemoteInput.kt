@@ -199,11 +199,19 @@ internal class RemoteInput(
         }
     }
 
-    fun clickResult(serial: Int, applied: Boolean) {
+    fun clickResult(serial: Int, applied: Boolean, reason: String? = null) {
         if (pendingClick != serial) return
         pendingClick = null
         clickNotice?.cancel()
-        if (!applied) reportClickFailure("Windows couldn’t apply the click.")
+        if (!applied) reportClickFailure(when (reason) {
+            "display_changed" -> "The shared display changed. Tap again when the picture updates."
+            "capture_unavailable" -> "Rill is waiting for a fresh Windows image. Tap again when the picture updates."
+            "outside_display" -> "The pointer is outside the shared display."
+            "desktop_unavailable" -> "Rill couldn’t reach the active Windows desktop."
+            "input_unavailable" -> "The Windows input service didn’t confirm the click."
+            "windows_rejected" -> "Windows rejected the mouse input."
+            else -> "Windows couldn’t apply the click."
+        })
     }
 
     private fun reportClickFailure(message: String) {
