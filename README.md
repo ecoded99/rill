@@ -50,7 +50,15 @@ When both routes are available, the client starts with the first reachable one. 
 
 ## App updates
 
-Install the [latest Rill release](https://github.com/ecoded99/rill/releases/latest) to enable updates from the public GitHub repository without signing in. On Windows, the console service checks for signed stable releases after startup and every six hours. It installs a newer release in the background when the desktop app is closed and no remote viewers are connected. If the host is in use or the update check fails, it checks again in 15 minutes. The **App updates** dialog also supports manual updates.
+Install the [latest Rill release](https://github.com/ecoded99/rill/releases/latest) to enable updates from the public GitHub repository without signing in. On Windows, the console service checks for signed stable releases after startup and every six hours. It installs a newer release in the background when the desktop app is closed and no remote viewers are connected. If the host is in use or the update check fails, it checks again in 15 minutes.
+
+Starting with 0.2.15, **App updates** can request a background install and close the app. To request a check from PowerShell, first choose **Quit Rill** from the Windows notification area if the app is open.
+
+```powershell
+& "$env:ProgramFiles\Rill\rill-host.exe" --update-now
+```
+
+The service verifies and installs the signed release without an administrator prompt. Reopen Rill after the update finishes.
 
 Windows verifies the updater signature before running the installer. Android checks the download against GitHub’s checksum, confirms the APK matches the installed app’s signing certificate, and opens Android’s installer for approval. Android may ask you to allow installs from Rill the first time.
 
