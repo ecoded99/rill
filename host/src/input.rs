@@ -12,6 +12,7 @@ pub(crate) enum InputResult {
     DisplayChanged,
     CaptureUnavailable,
     OutsideDisplay,
+    PointerPositionChanged,
     DesktopUnavailable,
     InputUnavailable,
     WindowsRejected,
@@ -178,58 +179,40 @@ mod native {
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
             Input::KeyboardAndMouse::*,
-            WindowsAndMessaging::{
-                GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-                SM_YVIRTUALSCREEN,
-            },
+            WindowsAndMessaging::{GetPhysicalCursorPos, SetPhysicalCursorPos},
         },
     };
 
     pub fn position(display: Geometry, x: f32, y: f32) {
-        if let Some(event) = position_event(display, x, y) {
-            send(event);
-        }
+        let _ = place_pointer(display, x, y);
     }
 
-    fn position_event(display: Geometry, x: f32, y: f32) -> Option<INPUT> {
-        let (x, y) = absolute_position(display, x, y)?;
-        Some(mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0, x, y))
-    }
-
-    fn absolute_position(display: Geometry, x: f32, y: f32) -> Option<(i32, i32)> {
-        let Some((x, y)) = display.point(x, y) else {
-            return None;
-        };
-        let (left, top, width, height, on_monitor) = unsafe {
+    fn place_pointer(display: Geometry, x: f32, y: f32) -> Result<(), InputResult> {
+        let (x, y) = display.point(x, y).ok_or(InputResult::OutsideDisplay)?;
+        let on_monitor = unsafe {
+            // Match the capture thread's coordinate space for the monitor hit test.
             let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let bounds = (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL)
-                    .0
-                    .is_null(),
-            );
-            if !previous.0.is_null() {
-                SetThreadDpiAwarenessContext(previous);
+            if previous.0.is_null() {
+                return Err(InputResult::WindowsRejected);
             }
-            bounds
+            let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL);
+            SetThreadDpiAwarenessContext(previous);
+            !monitor.0.is_null()
         };
-        on_monitor.then_some(())?;
-        Some((absolute_axis(x, left, width)?, absolute_axis(y, top, height)?))
-    }
-
-    fn absolute_axis(pixel: i32, origin: i32, extent: i32) -> Option<i32> {
-        let offset = i64::from(pixel) - i64::from(origin);
-        let extent = i64::from(extent);
-        if !(0..extent).contains(&offset) {
-            return None;
+        if !on_monitor {
+            return Err(InputResult::OutsideDisplay);
         }
-        // SendInput uses 65,536 steps. Aim inside the target pixel's bin so
-        // rounding cannot land on the neighboring pixel or monitor.
-        let normalized = (offset * 65_536 + 32_768) / extent;
-        (normalized * extent / 65_536 == offset).then_some(normalized as i32)
+        let mut actual = POINT::default();
+        unsafe {
+            // Physical coordinates are independent of the input thread's DPI context.
+            SetPhysicalCursorPos(x, y).map_err(|_| InputResult::WindowsRejected)?;
+            GetPhysicalCursorPos(&mut actual).map_err(|_| InputResult::WindowsRejected)?;
+        }
+        // Windows can confine the cursor even when the positioning call succeeds.
+        if (actual.x, actual.y) != (x, y) {
+            return Err(InputResult::PointerPositionChanged);
+        }
+        Ok(())
     }
 
     fn button_flags(button: u8, down: bool) -> MOUSE_EVENT_FLAGS {
@@ -245,39 +228,34 @@ mod native {
     }
 
     pub fn click(display: Geometry, x: f32, y: f32, button: u8) -> InputResult {
-        let Some(position) = position_event(display, x, y) else { return InputResult::OutsideDisplay; };
-        let input = [position, mouse_event(button_flags(button, true), 0, 0, 0),
-            mouse_event(button_flags(button, false), 0, 0, 0)];
+        if let Err(reason) = place_pointer(display, x, y) {
+            return reason;
+        }
+        let input = [mouse_event(button_flags(button, true), 0), mouse_event(button_flags(button, false), 0)];
         let sent = unsafe { SendInput(&input, size_of::<INPUT>() as i32) };
-        if sent == 2 { self::button(button, false); }
+        if sent == 1 { self::button(button, false); }
         if sent == input.len() as u32 { InputResult::Applied } else { InputResult::WindowsRejected }
     }
 
     pub fn button(button: u8, down: bool) -> bool {
-        button < 3 && send(mouse_event(button_flags(button, down), 0, 0, 0))
+        button < 3 && send(mouse_event(button_flags(button, down), 0))
     }
 
     pub fn positioned_button(display: Geometry, x: f32, y: f32, button: u8, down: bool) -> bool {
-        send_positioned(display, x, y, mouse_event(button_flags(button, down), 0, 0, 0))
+        place_pointer(display, x, y).is_ok() && self::button(button, down)
     }
 
     pub fn scroll(display: Geometry, x: f32, y: f32, dy: i32) {
-        send_positioned(display, x, y, mouse_event(MOUSEEVENTF_WHEEL, dy as u32, 0, 0));
+        if place_pointer(display, x, y).is_ok() {
+            send(mouse_event(MOUSEEVENTF_WHEEL, dy as u32));
+        }
     }
 
-    fn send_positioned(display: Geometry, x: f32, y: f32, event: INPUT) -> bool {
-        position_event(display, x, y).is_some_and(|pos| unsafe {
-            SendInput(&[pos, event], size_of::<INPUT>() as i32) == 2
-        })
-    }
-
-    fn mouse_event(flags: MOUSE_EVENT_FLAGS, data: u32, x: i32, y: i32) -> INPUT {
+    fn mouse_event(flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
         INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
-                    dx: x,
-                    dy: y,
                     mouseData: data,
                     dwFlags: flags,
                     ..Default::default()
@@ -335,20 +313,6 @@ mod native {
 
     fn send(input: INPUT) -> bool {
         unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
-    }
-
-    #[test]
-    fn absolute_motion_targets_every_pixel_across_monitor_seams() {
-        for (origin, extent) in [(-2560, 6400), (-1440, 3600), (0, 1920), (0, 1)] {
-            for offset in 0..extent {
-                let pixel = origin + offset;
-                let input = absolute_axis(pixel, origin, extent).unwrap();
-                assert!((0..=65_535).contains(&input));
-                assert_eq!(i64::from(input) * i64::from(extent) / 65_536, i64::from(offset));
-            }
-            assert_eq!(absolute_axis(origin - 1, origin, extent), None);
-            assert_eq!(absolute_axis(origin + extent, origin, extent), None);
-        }
     }
 }
 

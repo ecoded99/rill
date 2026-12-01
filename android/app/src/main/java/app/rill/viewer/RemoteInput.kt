@@ -285,6 +285,7 @@ internal class RemoteInput(
             "display_changed" -> "The shared display changed. Tap again when the picture updates."
             "capture_unavailable" -> "Rill is waiting for a fresh Windows image. Tap again when the picture updates."
             "outside_display" -> "The pointer is outside the shared display."
+            "pointer_position_changed" -> "Windows couldn’t move the pointer to the click target."
             "desktop_unavailable" -> "Rill couldn’t reach the active Windows desktop."
             "input_unavailable" -> "The Windows input service didn’t confirm the click."
             "windows_rejected" -> "Windows rejected the mouse input."
