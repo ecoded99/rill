@@ -54,10 +54,23 @@ class TouchpadGestureTest {
 
     @Test fun holdThenMoveStartsDragAndAddingAContactCancelsIt() {
         val sequence = Sequence()
-        assertEquals(TouchpadAction.Move(Offset(12f, 0f), startDrag = true), sequence.frame(520, Finger(1, 12f)))
+        val drag = sequence.frame(520, Finger(1, 12f)) as TouchpadAction.Move
+        assertTrue(drag.startDrag)
+        assertEquals(2f, drag.delta.x, .0001f)
+        assertEquals(0f, drag.delta.y, .0001f)
         assertNull(sequence.frame(550, Finger(1, 12f), Finger(2, 50f)))
         assertTrue(sequence.gesture.cancelled)
         assertNull(sequence.frame(570, Finger(1, 12f, pressed = false), Finger(2, 50f, pressed = false)))
+    }
+
+    @Test fun dragDoesNotJumpWhenTheFingerRollsOnLift() {
+        val sequence = Sequence()
+        assertNull(sequence.frame(480, Finger(1, 0f, 8f)))
+        val first = sequence.frame(520, Finger(1, 12f, 8f)) as TouchpadAction.Move
+        assertTrue(first.startDrag)
+        assertTrue(first.delta.y in 0f..3f)
+        assertEquals(TouchpadAction.Move(Offset(13f, 0f)), sequence.frame(540, Finger(1, 25f, 8f)))
+        assertNull(sequence.frame(560, Finger(1, 25f, 19f, pressed = false)))
     }
 
     @Test fun overlappingTwoFingerTapRightClicksButReplacingAContactDoesNot() {
