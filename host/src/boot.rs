@@ -5,7 +5,7 @@ use crate::{
     Host, HostConfig,
     access::replace,
     input::{HeldInput, Input, InputResult},
-    screen::{Display, Frame, Geometry, Screen},
+    screen::{CursorShape, Display, Frame, Geometry, Screen},
 };
 use anyhow::{Context, Result, ensure};
 use rill_protocol::Role;
@@ -851,6 +851,7 @@ mod tests {
             damage: None,
             captured: Instant::now(),
             cursor: None,
+            cursor_shape: None,
             activity: None,
             focused_window: None,
         };
@@ -967,6 +968,8 @@ struct ImageInfo {
     damage: Option<crate::screen::Damage>,
     display: Geometry,
     cursor: Option<(f32, f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor_shape: Option<CursorShape>,
     activity: Option<(f32, f32)>,
     #[serde(default)]
     focused_window: Option<crate::screen::Region>,
@@ -1052,6 +1055,7 @@ fn display_reply(
             damage: frame.damage.clone(),
             display: frame.geometry,
             cursor: frame.cursor,
+            cursor_shape: frame.cursor_shape.as_deref().cloned(),
             activity: frame.activity,
             focused_window: frame.focused_window,
         }),
@@ -1258,6 +1262,7 @@ pub(crate) fn receive_frames(
                             damage: info.damage,
                             captured: Instant::now(),
                             cursor: info.cursor,
+                            cursor_shape: info.cursor_shape.map(Arc::new),
                             activity: info.activity,
                             focused_window: info.focused_window,
                         }));

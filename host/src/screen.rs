@@ -110,7 +110,7 @@ impl Geometry {
             self.source == requested
         }
     }
-    fn relative_position(self, x: i32, y: i32) -> Option<(f32, f32)> {
+    pub(crate) fn relative_position(self, x: i32, y: i32) -> Option<(f32, f32)> {
         let x = (i64::from(x) - i64::from(self.left)) as f32 / self.width as f32;
         let y = (i64::from(y) - i64::from(self.top)) as f32 / self.height as f32;
         ((0.0..1.0).contains(&x) && (0.0..1.0).contains(&y)).then_some((x, y))
@@ -173,6 +173,13 @@ pub struct Damage {
     pub dirty: Vec<PixelRect>,
 }
 
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct CursorShape {
+    pub x: u32,
+    pub y: u32,
+    pub webp: String,
+}
+
 pub struct Frame {
     pub geometry: Geometry,
     pub pixels: Arc<RgbImage>,
@@ -180,6 +187,7 @@ pub struct Frame {
     pub captured: Instant,
     pub activity: Option<(f32, f32)>,
     pub cursor: Option<(f32, f32)>,
+    pub(crate) cursor_shape: Option<Arc<CursorShape>>,
     pub focused_window: Option<Region>,
 }
 
@@ -499,6 +507,7 @@ fn synthetic_screen(
                 damage: None,
                 captured: Instant::now(),
                 cursor: geometry.relative_position((position + 50) as i32, 173),
+                cursor_shape: None,
                 activity: None,
                 focused_window: None,
             })));
@@ -577,6 +586,7 @@ fn still_image_screen(
                     pixels: pixels.clone(),
                     captured: Instant::now(),
                     cursor: None,
+                    cursor_shape: None,
                     activity: None,
                     focused_window: Some(Region {
                         left: 0.,
@@ -769,6 +779,7 @@ mod windows_capture {
     ) {
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let mut revision = 0u32;
+        let mut pointer = crate::cursor::CursorSampler::default();
         while !stop.load(Ordering::Acquire) {
             let topology = physical_monitors();
             let Some(probe) = webrtc_capturer() else {
@@ -905,13 +916,15 @@ mod windows_capture {
                 };
                 if let Some((pixels, damage)) = captured {
                     last_success = Instant::now();
-                    let (cursor, focused_window) = local_focus(geometry);
+                    let (cursor, cursor_shape) = pointer.sample(geometry);
+                    let focused_window = local_focus(geometry);
                     frames.send_replace(Some(Arc::new(Frame {
                         geometry,
                         pixels,
                         damage,
                         captured: Instant::now(),
                         cursor,
+                        cursor_shape,
                         activity: focused_window.map(Region::center),
                         focused_window,
                     })));
@@ -930,17 +943,13 @@ mod windows_capture {
 use windows_capture::desktop;
 
 #[cfg(windows)]
-fn local_focus(geometry: Geometry) -> (Option<(f32, f32)>, Option<Region>) {
+fn local_focus(geometry: Geometry) -> Option<Region> {
     use windows::Win32::{
-        Foundation::{POINT, RECT},
-        UI::WindowsAndMessaging::{GetForegroundWindow, GetPhysicalCursorPos, GetWindowRect},
+        Foundation::RECT,
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect},
     };
-    let mut point = POINT::default();
     let mut window = RECT::default();
-    let pointer = unsafe { GetPhysicalCursorPos(&mut point).is_ok() }
-        .then(|| geometry.relative_position(point.x, point.y))
-        .flatten();
-    let foreground = unsafe { GetWindowRect(GetForegroundWindow(), &mut window).is_ok() }
+    unsafe { GetWindowRect(GetForegroundWindow(), &mut window).is_ok() }
         .then(|| Region {
             left: ((window.left - geometry.left) as f32 / geometry.width as f32).clamp(0.0, 1.0),
             top: ((window.top - geometry.top) as f32 / geometry.height as f32).clamp(0.0, 1.0),
@@ -948,8 +957,7 @@ fn local_focus(geometry: Geometry) -> (Option<(f32, f32)>, Option<Region>) {
             bottom: ((window.bottom - geometry.top) as f32 / geometry.height as f32)
                 .clamp(0.0, 1.0),
         })
-        .filter(|region| region.left < region.right && region.top < region.bottom);
-    (pointer, foreground)
+        .filter(|region| region.left < region.right && region.top < region.bottom)
 }
 
 #[cfg(not(windows))]

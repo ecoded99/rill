@@ -35,9 +35,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.positionChanged
@@ -46,6 +48,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -67,8 +70,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.dropWhile
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.webrtc.EglBase
@@ -369,18 +370,17 @@ private val centerSaver = listSaver<Offset, Float>(
 private fun Viewer(model: ViewerModel) {
     var toolsOpen by rememberSaveable { mutableStateOf(true) }
     var statsOpen by remember { mutableStateOf(false) }
+    var draft by remember(model.host?.id) { mutableStateOf("") }
     val input = model.remoteInput
+    val softwareKeyboard = LocalSoftwareKeyboardController.current
+    fun closeKeyboard() {
+        softwareKeyboard?.hide()
+        input.changeKeyboard(false)
+    }
     val showStats = statsOpen && !input.keyboardOpen && input.keyboard.unconfirmed.isEmpty()
     DisposableEffect(model, showStats) {
         model.requestStats(showStats)
         onDispose { model.requestStats(false) }
-    }
-    val ime = WindowInsets.ime
-    val imeDensity = LocalDensity.current
-    LaunchedEffect(input.keyboardOpen, ime, imeDensity) {
-        if (!input.keyboardOpen) return@LaunchedEffect
-        snapshotFlow { ime.getBottom(imeDensity) }.dropWhile { it == 0 }.first { it == 0 }
-        input.changeKeyboard(false)
     }
     LaunchedEffect(input.keyboard.pendingText) {
         val serial = input.keyboard.pendingText ?: return@LaunchedEffect
@@ -407,7 +407,7 @@ private fun Viewer(model: ViewerModel) {
         }
     }
     BackHandler {
-        if (input.keyboardOpen) input.changeKeyboard(false)
+        if (input.keyboardOpen) closeKeyboard()
         else if (statsOpen) statsOpen = false
         else if (model.remoteInput.touchpad && !toolsOpen) toolsOpen = true
         else if (toolsOpen) toolsOpen = false else model.disconnect()
@@ -427,8 +427,11 @@ private fun Viewer(model: ViewerModel) {
         val cutout = WindowInsets.displayCutout.asPaddingValues()
         val dockHeight = if (!toolsOpen && !input.keyboardOpen) 0.dp else with(density) { maxOf(48.dp, 28.sp.toDp() + 12.dp) } +
             (if (topBar) cutout.calculateTopPadding() else cutout.calculateBottomPadding())
-        val navigationHeight = if (input.keyboardOpen) 40.dp else 0.dp
-        val controlsHeight = dockHeight + navigationHeight
+        val navigationHeight = if (input.keyboardOpen && maxHeight >= 280.dp) 44.dp else 0.dp
+        val textHeight = if (input.keyboardOpen) {
+            with(density) { maxOf(60.dp, 32.sp.toDp() + 20.dp) } + navigationHeight
+        } else 0.dp
+        val controlsHeight = dockHeight + textHeight
         val canvas = IntSize(constraints.maxWidth,
             (constraints.maxHeight - with(density) { controlsHeight.roundToPx() }).coerceAtLeast(1))
         val camera = remember(canvas, aspect) { ViewerCamera(canvas, aspect) }
@@ -467,8 +470,8 @@ private fun Viewer(model: ViewerModel) {
         LaunchedEffect(model, viewport, picture?.display, picture?.inputRevision) {
             snapshotFlow { viewport.value }.collect { model.focus(it) }
         }
-        Box(Modifier.fillMaxSize().padding(top = if (topBar) controlsHeight else 0.dp,
-            bottom = if (topBar) 0.dp else controlsHeight).clipToBounds().testTag("viewer-" + model.host?.id).semantics {
+        Box(Modifier.fillMaxSize().padding(top = if (topBar) dockHeight else 0.dp,
+            bottom = textHeight + if (topBar) 0.dp else dockHeight).clipToBounds().testTag("viewer-" + model.host?.id).semantics {
                 contentDescription = "Desktop viewer"
                 onClick(label = if (toolsOpen) "Hide viewer controls" else "Show viewer controls") {
                     toolsOpen = !toolsOpen
@@ -552,15 +555,7 @@ private fun Viewer(model: ViewerModel) {
                         } finally { android.os.Trace.endSection() }
                     }
                 }
-                Canvas(Modifier.matchParentSize()) {
-                    val pointer = model.remoteInput.pointer ?: if (picture.pointerX != null && picture.pointerY != null)
-                        Offset(picture.pointerX, picture.pointerY) else null
-                    if (pointer != null) {
-                        val point = camera.screenOrigin(center, zoom, fillMode) + camera.screenDelta(pointer, zoom)
-                        drawCircle(Color(0xff102522), 3.dp.toPx(), point)
-                        drawCircle(Color.White, 2.dp.toPx(), point)
-                    }
-                }
+                WindowsPointer(picture, camera, center, zoom, fillMode, Modifier.matchParentSize())
             }
             if (model.host?.canControl == true && input.touchpad) {
                 Box(Modifier.matchParentSize().remoteTouchpad(input, camera, movePointer, pinch, settlePinch))
@@ -586,27 +581,64 @@ private fun Viewer(model: ViewerModel) {
             }
         }
         if (input.keyboardOpen && model.host?.canControl == true) {
-            RemoteIme(input, Modifier.align(Alignment.Center).size(1.dp))
-            RemoteNavigation(input, Modifier.align(if (topBar) Alignment.TopCenter else Alignment.BottomCenter)
-                .padding(top = if (topBar) dockHeight else 0.dp, bottom = if (topBar) 0.dp else dockHeight)
-                .fillMaxWidth().height(navigationHeight))
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(textHeight)) {
+                if (navigationHeight > 0.dp) RemoteNavigation(input, Modifier.fillMaxWidth().height(navigationHeight))
+                RemoteTextEntry(input, draft, { draft = it }, Modifier.fillMaxWidth().weight(1f))
+            }
         }
         RemoteTextRecovery(input.keyboard,
-            Modifier.align(Alignment.TopCenter).padding(top = if (topBar) controlsHeight else 0.dp))
+            Modifier.align(Alignment.TopCenter).padding(top = if (topBar) dockHeight else 0.dp))
         if (showStats) NerdStatsPanel(model.stats, { statsOpen = false }, Modifier.align(Alignment.TopEnd)
             .padding(top = if (topBar) controlsHeight else 0.dp)
             .safeDrawingPadding().padding(8.dp)
             .heightIn(max = ((maxHeight - controlsHeight) * .72f).coerceAtLeast(0.dp)))
-        if (toolsOpen || input.keyboardOpen) ViewerControls(model, topBar, { toolsOpen = false; input.changeKeyboard(false) },
-            Modifier.align(if (topBar) Alignment.TopCenter else Alignment.BottomCenter).fillMaxWidth().height(dockHeight),
+        if (toolsOpen || input.keyboardOpen) ViewerControls(model, topBar, { toolsOpen = false; closeKeyboard() },
+            Modifier.align(if (topBar) Alignment.TopCenter else Alignment.BottomCenter)
+                .padding(bottom = if (topBar) 0.dp else textHeight).fillMaxWidth().height(dockHeight),
             zoom, fillMode, camera.canEnlarge(zoom),
             zoomBy = {
                 transform(Offset(camera.window.width / 2f, camera.window.height / 2f), Offset.Zero, it)
                 if (!camera.canEnlarge(zoom)) model.focus(viewport.value, settled = true)
             },
             fit = { reset(false) }, fill = { reset(true) },
-            keyboard = { input.changeKeyboard(!input.keyboardOpen) },
+            keyboard = { if (input.keyboardOpen) closeKeyboard() else input.changeKeyboard(true) },
             statsOpen = statsOpen, toggleStats = { statsOpen = !statsOpen })
+    }
+}
+
+@Composable
+private fun WindowsPointer(picture: Picture, camera: ViewerCamera, center: Offset, zoom: Float,
+                           fillMode: Boolean, modifier: Modifier) {
+    val x = picture.pointerX ?: return
+    val y = picture.pointerY ?: return
+    if (x !in 0f..1f || y !in 0f..1f) return
+    val shape = picture.cursorShape
+    val image = remember(shape) { shape?.bitmap?.asImageBitmap() }
+    Canvas(modifier) {
+        val point = camera.screenOrigin(center, zoom, fillMode) + camera.screenDelta(Offset(x, y), zoom)
+        if (shape != null && image != null) {
+            val edge = maxOf(image.width, image.height)
+            val scale = (camera.screenDelta(Offset(1f, 0f), zoom).x / picture.sourceWidth.coerceAtLeast(1))
+                .coerceIn(16.dp.toPx() / edge, 48.dp.toPx() / edge)
+            drawImage(image, dstOffset = IntOffset((point.x - shape.hotspotX * scale).roundToInt(),
+                (point.y - shape.hotspotY * scale).roundToInt()),
+                dstSize = IntSize((image.width * scale).roundToInt().coerceAtLeast(1),
+                    (image.height * scale).roundToInt().coerceAtLeast(1)))
+        } else {
+            val unit = 1.dp.toPx()
+            val arrow = Path().apply {
+                moveTo(point.x, point.y)
+                lineTo(point.x, point.y + 13 * unit)
+                lineTo(point.x + 3.5f * unit, point.y + 10 * unit)
+                lineTo(point.x + 6 * unit, point.y + 15 * unit)
+                lineTo(point.x + 8 * unit, point.y + 14 * unit)
+                lineTo(point.x + 5.5f * unit, point.y + 9 * unit)
+                lineTo(point.x + 10 * unit, point.y + 9 * unit)
+                close()
+            }
+            drawPath(arrow, Color.Black, style = Stroke(2.dp.toPx()))
+            drawPath(arrow, Color.White)
+        }
     }
 }
 

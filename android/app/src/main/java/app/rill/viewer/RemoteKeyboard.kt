@@ -2,36 +2,36 @@ package app.rill.viewer
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
-import android.text.Editable
-import android.text.InputType
-import android.text.Selection
-import android.text.SpannableStringBuilder
-import android.view.KeyEvent
-import android.view.View
-import android.view.inputmethod.BaseInputConnection
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
-import android.view.inputmethod.TextAttribute
-import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 
 private const val CHUNK_UNITS = 256
 private const val QUEUE_LIMIT = 256
@@ -51,8 +51,6 @@ internal class RemoteKeyQueue(
     var pendingText by mutableStateOf<Int?>(null)
         private set
     var unconfirmed by mutableStateOf("")
-        private set
-    var epoch by mutableStateOf(0)
         private set
 
     fun commit(text: String) {
@@ -141,7 +139,6 @@ internal class RemoteKeyQueue(
 
     fun release() {
         rememberUnconfirmed("")
-        epoch++
     }
 
     private fun fail(extra: String = "") {
@@ -202,172 +199,45 @@ internal fun RemoteNavigation(input: RemoteInput, modifier: Modifier) {
 }
 
 @Composable
-internal fun RemoteIme(input: RemoteInput, modifier: Modifier) {
-    AndroidView(factory = { RemoteImeView(it, input) }, modifier = modifier,
-        update = { it.updateEpoch(input.keyboard.epoch) })
-}
-
-internal class RemoteImeView(context: Context, private val input: RemoteInput) : View(context) {
-    private val ime = context.getSystemService(InputMethodManager::class.java)
-    private var epoch = input.keyboard.epoch
-    private var connection: BaseInputConnection? = null
-    private var composingBackspace = false
-
-    init {
-        isFocusableInTouchMode = true
-        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+internal fun RemoteTextEntry(input: RemoteInput, draft: String, edit: (String) -> Unit, modifier: Modifier) {
+    val focus = remember { FocusRequester() }
+    val ime = LocalSoftwareKeyboardController.current
+    val send = { if (input.sendDraft(draft)) edit("") }
+    LaunchedEffect(focus) {
+        focus.requestFocus()
+        ime?.show()
     }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        input.imeView = this
-        requestFocus()
-        post {
-            if (isAttachedToWindow && input.imeView === this && input.keyboardOpen) {
-                ime.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
-            }
+    DisposableEffect(input) {
+        onDispose { input.editingText = false }
+    }
+    Surface(modifier, color = MaterialTheme.colorScheme.surfaceContainer) {
+        Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = edit,
+                modifier = Modifier.weight(1f)
+                    .focusRequester(focus)
+                    .onFocusChanged { input.editingText = it.isFocused },
+                label = { Text("Remote text", maxLines = 1) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { send() }),
+            )
+            TextButton(onClick = send, enabled = draft.isNotEmpty()) { Text("Send") }
+            IconButton(
+                onClick = { input.navigationKey(8) },
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Windows Backspace" },
+            ) { Text("⌫", style = MaterialTheme.typography.titleLarge) }
+            IconButton(
+                onClick = {
+                    if (draft.isEmpty()) input.navigationKey(13)
+                    else if (input.sendDraft(draft)) {
+                        edit("")
+                        input.navigationKey(13)
+                    }
+                },
+                modifier = Modifier.size(48.dp).semantics { contentDescription = "Windows Enter" },
+            ) { Text("↵", style = MaterialTheme.typography.titleLarge) }
         }
-    }
-
-    override fun onDetachedFromWindow() {
-        if (input.imeView === this) {
-            if (input.keyboardOpen) hideIme()
-            input.imeView = null
-        }
-        connection = null
-        super.onDetachedFromWindow()
-    }
-
-    private fun hideIme() {
-        windowToken?.let { ime.hideSoftInputFromWindow(it, 0) }
-    }
-
-    fun dismiss() {
-        finishComposition()
-        // Hide while the editor still belongs to the window. AndroidView may detach it
-        // before its release callback runs, at which point its window token is gone.
-        hideIme()
-    }
-
-    fun finishComposition() {
-        connection?.takeIf { it.editable?.isNotEmpty() == true }?.finishComposingText()
-    }
-
-    fun handleComposingKey(event: KeyEvent): Boolean {
-        val editor = connection ?: return false
-        if (event.keyCode == KeyEvent.KEYCODE_DEL) {
-            if (event.action == KeyEvent.ACTION_UP && composingBackspace) {
-                composingBackspace = false
-                return true
-            }
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                composingBackspace = editor.editable?.isNotEmpty() == true &&
-                    editor.deleteSurroundingTextInCodePoints(1, 0)
-                return composingBackspace
-            }
-        }
-        if (event.action == KeyEvent.ACTION_DOWN) finishComposition()
-        return false
-    }
-
-    fun updateEpoch(value: Int) {
-        if (value == epoch) return
-        epoch = value
-        composingBackspace = false
-        ime.restartInput(this)
-    }
-
-    override fun onCheckIsTextEditor() = true
-
-    override fun onCreateInputConnection(info: EditorInfo): BaseInputConnection {
-        info.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-        info.imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI or
-            EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-        info.initialSelStart = 0
-        info.initialSelEnd = 0
-        val createdAt = epoch
-        return object : BaseInputConnection(this, true) {
-            private val composing = SpannableStringBuilder().also { Selection.setSelection(it, 0) }
-            override fun getEditable(): Editable = composing
-
-            private fun active() = isAttachedToWindow && input.keyboardOpen &&
-                input.keyboard.epoch == createdAt && connection === this
-
-            private fun commit(text: String): Boolean {
-                if (!active()) return false
-                removeComposingSpans(composing)
-                composing.clear()
-                Selection.setSelection(composing, 0)
-                reportSelection()
-                input.keyboard.commit(text)
-                return true
-            }
-
-            override fun commitText(text: CharSequence?, newCursorPosition: Int) =
-                commit(text?.toString().orEmpty())
-
-            @RequiresApi(34)
-            override fun replaceText(start: Int, end: Int, text: CharSequence, newCursorPosition: Int,
-                                     textAttribute: TextAttribute?): Boolean {
-                val from = minOf(start, end)
-                val to = maxOf(start, end)
-                if (!active() || from < 0 || to > composing.length) return false
-                val replacement = composing.replace(from, to, text).toString()
-                return commit(replacement)
-            }
-
-            override fun finishComposingText() = commit(composing.toString())
-
-            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (!active()) return false
-                val updated = super.setComposingText(text, newCursorPosition)
-                reportSelection()
-                return updated
-            }
-
-            private fun reportSelection() = ime.updateSelection(this@RemoteImeView,
-                Selection.getSelectionStart(composing), Selection.getSelectionEnd(composing),
-                getComposingSpanStart(composing), getComposingSpanEnd(composing))
-
-            private fun delete(before: Int, after: Int, codePoints: Boolean): Boolean {
-                if (!active()) return false
-                if (composing.isEmpty()) {
-                    input.keyboard.stroke(8, before)
-                    input.keyboard.stroke(46, after)
-                    return true
-                }
-                val start = minOf(Selection.getSelectionStart(composing), Selection.getSelectionEnd(composing))
-                    .coerceIn(0, composing.length)
-                val end = maxOf(Selection.getSelectionStart(composing), Selection.getSelectionEnd(composing))
-                    .coerceIn(start, composing.length)
-                val left = if (codePoints) Character.offsetByCodePoints(composing, start,
-                    -before.coerceIn(0, Character.codePointCount(composing, 0, start)))
-                    else start - before.coerceIn(0, start)
-                val right = if (codePoints) Character.offsetByCodePoints(composing, end,
-                    after.coerceIn(0, Character.codePointCount(composing, end, composing.length)))
-                    else end + after.coerceIn(0, composing.length - end)
-                composing.delete(end, right)
-                composing.delete(left, start)
-                reportSelection()
-                return true
-            }
-
-            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) =
-                delete(beforeLength, afterLength, false)
-
-            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int) =
-                delete(beforeLength, afterLength, true)
-
-            override fun performEditorAction(actionCode: Int): Boolean {
-                if (!active()) return false
-                finishComposingText()
-                input.keyboard.stroke(if (actionCode == EditorInfo.IME_ACTION_NEXT) 9 else 13)
-                return true
-            }
-
-            override fun sendKeyEvent(event: KeyEvent): Boolean {
-                return active() && input.hardwareKey(event)
-            }
-        }.also { connection = it }
     }
 }
