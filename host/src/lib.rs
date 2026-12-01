@@ -10,6 +10,8 @@ mod movement;
 mod patches;
 mod rtc;
 mod screen;
+#[cfg(windows)]
+mod updates;
 
 use access::Access;
 use anyhow::{Context, Result, ensure};
