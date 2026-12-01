@@ -36,7 +36,7 @@ use windows_service::{
     service::{
         Service, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceDependency,
         ServiceErrorControl, ServiceExitCode, ServiceInfo, ServiceSidType, ServiceStartType,
-        ServiceState, ServiceStatus, ServiceType,
+        ServiceState, ServiceStatus, ServiceType, UserEventCode,
     },
     service_control_handler::{self, ServiceControlHandlerResult},
     service_dispatcher,
@@ -44,8 +44,8 @@ use windows_service::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+        CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_PIPE_CONNECTED, ERROR_SERVICE_NOT_ACTIVE,
+        GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
     },
     Security::{
         AdjustTokenPrivileges,
@@ -90,6 +90,7 @@ use windows_sys::Win32::{
 
 const BROKER: &str = "RillConsole";
 const TRANSPORT: &str = "RillTransport";
+const UPDATE_CONTROL: u32 = 128;
 const ADMIN: &str = r"\\.\pipe\Rill.Management.1";
 const FRAMES: &str = r"\\.\pipe\Rill.Display.1";
 const INPUT: &str = r"\\.\pipe\Rill.Input.2";
@@ -259,6 +260,16 @@ pub fn run_broker() -> Result<()> {
 
 pub fn run_transport() -> Result<()> {
     service_dispatcher::start(TRANSPORT, transport_main)?;
+    Ok(())
+}
+
+pub fn request_update() -> Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = manager
+        .open_service(BROKER, ServiceAccess::USER_DEFINED_CONTROL)
+        .context("open the installed Rill Console service")?;
+    let code = UserEventCode::from_raw(UPDATE_CONTROL).expect("valid service control code");
+    service.notify(code).context("request a Rill update check")?;
     Ok(())
 }
 
@@ -456,14 +467,19 @@ fn current_user() -> Result<String> {
 }
 
 fn broker_dispatch(_: Vec<OsString>) {
-    let _ = dispatch(BROKER, broker);
+    let (request, requests) = async_mpsc::channel(1);
+    let _ = dispatch(BROKER, Some(request), |stop| broker(stop, requests));
 }
 
 fn transport_dispatch(_: Vec<OsString>) {
-    let _ = dispatch(TRANSPORT, transport);
+    let _ = dispatch(TRANSPORT, None, transport);
 }
 
-fn dispatch(name: &str, run: impl FnOnce(Arc<AtomicBool>) -> Result<()>) -> Result<()> {
+fn dispatch(
+    name: &str,
+    update_request: Option<async_mpsc::Sender<()>>,
+    run: impl FnOnce(Arc<AtomicBool>) -> Result<()>,
+) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let on_event = stop.clone();
     let handle = service_control_handler::register(name, move |control| match control {
@@ -471,6 +487,17 @@ fn dispatch(name: &str, run: impl FnOnce(Arc<AtomicBool>) -> Result<()>) -> Resu
         ServiceControl::Stop | ServiceControl::Shutdown => {
             on_event.store(true, Ordering::Release);
             ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::UserEvent(code) if code.to_raw() == UPDATE_CONTROL => {
+            match update_request.as_ref().map(|request| request.try_send(())) {
+                Some(Ok(())) | Some(Err(async_mpsc::error::TrySendError::Full(()))) => {
+                    ServiceControlHandlerResult::NoError
+                }
+                Some(Err(async_mpsc::error::TrySendError::Closed(()))) => {
+                    ServiceControlHandlerResult::Other(ERROR_SERVICE_NOT_ACTIVE)
+                }
+                None => ServiceControlHandlerResult::NotImplemented,
+            }
         }
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
@@ -603,8 +630,8 @@ impl Drop for OwnedHandle {
     }
 }
 
-fn broker(stop: Arc<AtomicBool>) -> Result<()> {
-    crate::updates::start(stop.clone());
+fn broker(stop: Arc<AtomicBool>, requests: async_mpsc::Receiver<()>) -> Result<()> {
+    crate::updates::start(stop.clone(), requests);
     let mut process: Option<(u32, OwnedHandle)> = None;
     let mut last_problem = None;
     while !stop.load(Ordering::Acquire) {

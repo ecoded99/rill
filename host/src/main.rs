@@ -18,6 +18,11 @@ async fn main() -> Result<()> {
             "--install-services" => return rill_host::boot::install(),
             "--stop-services" => return rill_host::boot::stop_installed(false),
             "--remove-services" => return rill_host::boot::stop_installed(true),
+            "--update-now" => {
+                rill_host::boot::request_update()?;
+                println!("Rill update check requested. The service installs updates when Rill is closed and no viewers are connected.");
+                return Ok(());
+            }
             _ => {}
         }
     }

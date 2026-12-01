@@ -1,4 +1,5 @@
-use tauri::AppHandle;
+use crate::Running;
+use tauri::{AppHandle, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 const RELEASES: &str = "https://github.com/ecoded99/rill/releases";
@@ -31,13 +32,24 @@ pub async fn check_app_update(app: AppHandle) -> Result<Option<String>, String> 
 }
 
 #[tauri::command]
-pub async fn install_app_update(app: AppHandle, version: String) -> Result<(), String> {
-    let update = find_update(&app)
+pub async fn install_app_update(
+    app: AppHandle,
+    running: State<'_, Running>,
+    version: String,
+) -> Result<(), String> {
+    find_update(&app)
         .await?
         .filter(|update| update.version == version)
         .ok_or("The available release changed. Check for updates again.")?;
-    update
-        .download_and_install(|_, _| {}, || {})
+
+    let local_host = running.0.lock().await;
+    if local_host.is_some() {
+        return Err("Stop sharing from this app before installing the update.".into());
+    }
+    tauri::async_runtime::spawn_blocking(rill_host::boot::request_update)
         .await
-        .map_err(|_| "Rill could not download, verify, or start the Windows installer.".into())
+        .map_err(|_| "Rill could not contact the Windows update service.".to_owned())?
+        .map_err(|error| format!("Rill could not request a background update. {error:#}"))?;
+    app.exit(0);
+    Ok(())
 }

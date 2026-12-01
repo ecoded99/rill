@@ -18,6 +18,7 @@ use std::{
     thread,
     time::Duration,
 };
+use tokio::{sync::mpsc, time::Instant};
 use windows_sys::Win32::{
     Storage::FileSystem::FILE_SHARE_READ, System::Threading::CREATE_NO_WINDOW,
 };
@@ -27,6 +28,14 @@ const INSTALLER: &str = "Rill-Windows-x64-Setup.exe";
 const STAGED: &str = ".rill-update.exe";
 const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(15 * 60);
+const REQUEST_INTERVAL: Duration = Duration::from_secs(10);
+const APP_EXIT_GRACE: Duration = Duration::from_secs(5);
+
+enum CheckOutcome {
+    Current,
+    Busy,
+    Started,
+}
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -70,7 +79,7 @@ fn signature_matches_version(signature: &Signature, version: &str) -> bool {
         == Some(version)
 }
 
-pub(crate) fn start(stop: Arc<AtomicBool>) {
+pub(crate) fn start(stop: Arc<AtomicBool>, mut requests: mpsc::Receiver<()>) {
     thread::spawn(move || {
         let result = (|| -> Result<()> {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -78,18 +87,36 @@ pub(crate) fn start(stop: Arc<AtomicBool>) {
                 .build()?;
             runtime.block_on(async {
                 let mut delay = Duration::from_secs(60);
+                let mut next_request = Instant::now();
                 while !stop.load(Ordering::Acquire) {
-                    tokio::time::sleep(delay).await;
+                    let Some(requested) = wait_for_check(&mut requests, delay, next_request).await else {
+                        break;
+                    };
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    delay = match check(&stop).await {
-                        Ok(next) => next,
+                    if requested {
+                        report_update("checking GitHub Releases on request", false);
+                    }
+                    let mut request_interval = REQUEST_INTERVAL;
+                    delay = match check(&stop, requested).await {
+                        Ok(CheckOutcome::Current) => INTERVAL,
+                        Ok(CheckOutcome::Busy) => {
+                            if requested {
+                                report_update("waiting for Rill to be idle before updating", false);
+                            }
+                            RETRY
+                        }
+                        Ok(CheckOutcome::Started) => {
+                            request_interval = RETRY;
+                            RETRY
+                        }
                         Err(error) => {
                             report_update(&format!("{error:#}"), true);
                             RETRY
                         }
                     };
+                    next_request = Instant::now() + request_interval;
                 }
             });
             Ok(())
@@ -98,6 +125,21 @@ pub(crate) fn start(stop: Arc<AtomicBool>) {
             report_update(&format!("{error:#}"), true);
         }
     });
+}
+
+async fn wait_for_check(
+    requests: &mut mpsc::Receiver<()>,
+    delay: Duration,
+    next_request: Instant,
+) -> Option<bool> {
+    tokio::select! {
+        () = tokio::time::sleep(delay) => Some(false),
+        request = requests.recv() => {
+            request?;
+            tokio::time::sleep_until(next_request).await;
+            Some(true)
+        }
+    }
 }
 
 async fn download(client: &reqwest::Client, url: &str, maximum: usize) -> Result<Vec<u8>> {
@@ -119,7 +161,7 @@ async fn download(client: &reqwest::Client, url: &str, maximum: usize) -> Result
     Ok(result)
 }
 
-async fn check(stop: &AtomicBool) -> Result<Duration> {
+async fn check(stop: &AtomicBool, requested: bool) -> Result<CheckOutcome> {
     let executable = std::env::current_exe()?.canonicalize()?;
     let directory = executable
         .parent()
@@ -163,10 +205,11 @@ async fn check(stop: &AtomicBool) -> Result<Duration> {
     let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let Some(asset) = manifest.newer_asset(&installed)? else {
         report_update(&format!("Windows host {installed} is current"), false);
-        return Ok(INTERVAL);
+        return Ok(CheckOutcome::Current);
     };
-    if !idle(directory).await || stop.load(Ordering::Acquire) {
-        return Ok(RETRY);
+    let exit_grace = if requested { APP_EXIT_GRACE } else { Duration::ZERO };
+    if !idle(directory, exit_grace).await || stop.load(Ordering::Acquire) {
+        return Ok(CheckOutcome::Busy);
     }
 
     let config: serde_json::Value =
@@ -186,8 +229,8 @@ async fn check(stop: &AtomicBool) -> Result<Duration> {
     public_key
         .verify(&bytes, &signature, false)
         .context("verify the Windows installer signature")?;
-    if !idle(directory).await || stop.load(Ordering::Acquire) {
-        return Ok(RETRY);
+    if !idle(directory, Duration::ZERO).await || stop.load(Ordering::Acquire) {
+        return Ok(CheckOutcome::Busy);
     }
 
     launch(directory, &staged, &bytes).context("start the signed Windows installer")?;
@@ -195,22 +238,38 @@ async fn check(stop: &AtomicBool) -> Result<Duration> {
         &format!("started background install for {}", manifest.version),
         false,
     );
-    Ok(RETRY)
+    Ok(CheckOutcome::Started)
 }
 
-async fn idle(directory: &Path) -> bool {
+async fn idle(directory: &Path, app_exit_grace: Duration) -> bool {
     // Restart Manager cannot close the desktop application across Windows sessions.
     let desktop = directory.join("rill-desktop.exe");
-    if OpenOptions::new()
-        .write(true)
-        .share_mode(0)
-        .open(desktop)
-        .is_err()
-    {
-        return false;
+    let deadline = Instant::now() + app_exit_grace;
+    while OpenOptions::new().write(true).share_mode(0).open(&desktop).is_err() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     matches!(manage(Management::Status).await, Ok(Some(status))
         if status.is_null() || status.get("viewers").and_then(serde_json::Value::as_u64) == Some(0))
+}
+
+#[tokio::test]
+async fn explicit_request_wakes_the_scheduled_update_worker() {
+    let (request, mut requests) = mpsc::channel(1);
+    request.try_send(()).unwrap();
+    let woke = tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_for_check(&mut requests, INTERVAL, Instant::now()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(woke, Some(true));
+    assert_eq!(
+        wait_for_check(&mut requests, Duration::ZERO, Instant::now()).await,
+        Some(false)
+    );
 }
 
 fn launch(directory: &Path, staged: &Path, bytes: &[u8]) -> Result<()> {

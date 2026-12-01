@@ -138,9 +138,9 @@ if (nativeWindow) {
     try {
       if (candidate) {
         if (activeRemote) throw new Error("Disconnect from the remote PC before installing the update.");
-        text("updates-status", `Downloading and verifying Rill ${candidate}…`);
+        text("updates-status", `Requesting a background install of Rill ${candidate}…`);
         await invoke("install_app_update", { version: candidate });
-        text("updates-status", "Follow the Windows installer to finish updating.");
+        text("updates-status", "Rill is closing so Windows can install the update.");
       } else {
         text("updates-status", "Checking GitHub…");
         version = await invoke<string | null>("check_app_update");
